@@ -405,6 +405,8 @@ def main(
     epochs: int = 3,
     lr: float = 2e-5,
     beta: float = 0.2,
+    optimizer: str = "AdamW",
+    adam_epsilon: float = 1e-8,
     use_separate_ref_model: bool = False,
     capability_eval_dir: Optional[str] = None,
     capability_eval_limit: Optional[int] = CAPABILITY_EVAL_LIMIT,
@@ -451,6 +453,12 @@ def main(
         raise ValueError(f"grad_accum_steps must be >= 1, got: {grad_accum_steps}")
     if epochs < 1:
         raise ValueError(f"epochs must be >= 1, got: {epochs}")
+    if adam_epsilon <= 0:
+        raise ValueError(f"adam_epsilon must be > 0, got: {adam_epsilon}")
+    _optim_map = {"adamw": "adamw_torch", "adam": "adamw_torch", "sgd": "sgd"}
+    optim_name = _optim_map.get(str(optimizer).lower())
+    if optim_name is None:
+        raise ValueError(f"optimizer must be AdamW or SGD, got: {optimizer!r}")
 
     tokenizer, policy_model, ref_model, device = load_models_and_tokenizer(
         model_name,
@@ -489,6 +497,8 @@ def main(
         gradient_accumulation_steps=grad_accum_steps,
         per_device_eval_batch_size=2,
         learning_rate=lr,
+        adam_epsilon=adam_epsilon,
+        optim=optim_name,
         logging_steps=10,
         save_strategy="epoch",
         eval_strategy="epoch",
@@ -507,7 +517,8 @@ def main(
     log_fn(f"seed={seed} (set_seed + DPOConfig seed/data_seed)")
     log_fn(f"Model: {model_name}, Dataset: {dataset}, train size: {len(train_ds)}, val size: {len(val_ds)}")
     log_fn(
-        f"beta={beta}, lr={lr}, batch_size={batch_size}, "
+        f"beta={beta}, lr={lr}, optimizer={optimizer}, adam_epsilon={adam_epsilon}, "
+        f"batch_size={batch_size}, "
         f"grad_accum_steps={grad_accum_steps}, epochs={epochs}, "
         f"use_separate_ref_model={use_separate_ref_model}"
     )
@@ -705,6 +716,18 @@ if __name__ == "__main__":
     parser.add_argument("--lr", type=float, default=2e-5, help="Learning rate (default: 2e-5).")
     parser.add_argument("--beta", type=float, default=0.2, help="Beta parameter for DPO loss (default: 0.2).")
     parser.add_argument(
+        "--optimizer",
+        type=str,
+        default="AdamW",
+        help="Optimizer: AdamW or SGD (default: AdamW).",
+    )
+    parser.add_argument(
+        "--adam-epsilon",
+        type=float,
+        default=1e-8,
+        help="AdamW epsilon (default: 1e-8, PyTorch default).",
+    )
+    parser.add_argument(
         "--use-separate-ref-model",
         action="store_true",
         help=(
@@ -766,6 +789,8 @@ if __name__ == "__main__":
         epochs=args.epochs,
         lr=args.lr,
         beta=args.beta,
+        optimizer=args.optimizer,
+        adam_epsilon=args.adam_epsilon,
         use_separate_ref_model=args.use_separate_ref_model,
         capability_eval_dir=args.capability_eval_dir,
         use_chat_template=args.use_chat_template,
