@@ -20,6 +20,8 @@ def parse_args(argv=None):
     parser.add_argument("--n-batches", type=int, default=32)
     parser.add_argument("--base-model", default="4b")
     parser.add_argument("--lr", type=float, default=1e-6)
+    parser.add_argument("--seed", type=int, default=43)
+    parser.add_argument("--logprob-precision", choices=("fp32", "legacy"), default="fp32")
     parser.add_argument("--out-dir", default=None)
     return parser.parse_args(argv)
 
@@ -45,7 +47,7 @@ def main(argv=None) -> None:
         adamw_hypothetical_update,
         combine_grads,
         cosine,
-        flat_of,
+        grad_list_norm,
         l2_norm,
         sign_flip_fraction,
         enable_dropout_free_checkpointing,
@@ -60,13 +62,16 @@ def main(argv=None) -> None:
     if not torch.cuda.is_available():
         raise SystemExit("diagnose_gradients.py needs a CUDA GPU. It does not update the model.")
     here = os.path.dirname(os.path.abspath(__file__))
-    lam_path = args.lambda0_json or os.path.join(here, "lambda0.json")
+    lam_path = args.lambda0_json or os.path.join(here, "lambda0_v2.json")
     with open(lam_path, encoding="utf-8") as handle:
         lam_payload = json.load(handle)
     lam = float(lam_payload["lambda0"])
     beta0 = float(lam_payload.get("beta0", 0.1))
-    out_dir = args.out_dir or here
-    set_seed(0)
+    out_dir = args.out_dir or os.path.join(here, "diagnostics_v2")
+    os.makedirs(out_dir, exist_ok=True)
+    if os.path.abspath(out_dir) == os.path.abspath(here):
+        raise SystemExit("refusing to overwrite historical init diagnostics in the experiment root")
+    set_seed(int(args.seed))
     train_ds, val_ds = build_dpo_datasets()
     splits = ensure_fixed_splits(
         os.path.join(here, "fixed_split.json"),
@@ -84,12 +89,14 @@ def main(argv=None) -> None:
         policy.parameters(), lr=float(args.lr), betas=(0.9, 0.999), eps=1e-8, weight_decay=0.01
     )
     balance_ratios = {(mode, beta): [] for mode in ("standard_sft", "normalized_sft", "corrected_sft") for beta in BETAS}
+    adam_betas = [0.01, 0.1, 0.5]
+    if beta0 not in adam_betas:
+        adam_betas.append(beta0)
     direction_vals = {
         (mode, beta): {"cos": [], "flip": [], "norm": []}
         for mode in MODES
-        for beta in (0.01, 0.1, 0.5)
+        for beta in adam_betas
     }
-    adam_betas = (0.01, 0.1, 0.5)
     for batch_index, indices in enumerate(batches):
         batch = rows_to_batch(train_ds, indices)
         by_beta = {}
@@ -103,20 +110,23 @@ def main(argv=None) -> None:
                 params,
                 beta=beta,
                 use_chat_template=USE_CHAT_TEMPLATE,
+                precision=args.logprob_precision,
             )
-            by_beta[beta] = (flat_of(grad_dpo), flat_of(grad_sft), grad_dpo, grad_sft)
+            by_beta[beta] = (grad_dpo, grad_sft)
         for mode in ("standard_sft", "normalized_sft", "corrected_sft"):
             for beta in BETAS:
-                g_dpo, g_sft, _raw_dpo, _raw_sft = by_beta[beta]
+                raw_dpo, raw_sft = by_beta[beta]
                 pref_scale, sft_scale = loss_scales(mode, beta, beta0, lam)
-                denom = l2_norm(sft_scale * g_sft)
-                numer = l2_norm(pref_scale * g_dpo)
+                g_pref = combine_grads(raw_dpo, raw_sft, pref_scale, 0.0)
+                g_sft_w = combine_grads(raw_dpo, raw_sft, 0.0, sft_scale)
+                denom = grad_list_norm(g_sft_w)
+                numer = grad_list_norm(g_pref)
                 balance_ratios[(mode, beta)].append(numer / denom if denom > 0 else float("inf"))
         updates = {}
         for mode in MODES:
             updates[mode] = {}
             for beta in adam_betas:
-                _g_dpo, _g_sft, raw_dpo, raw_sft = by_beta[beta]
+                raw_dpo, raw_sft = by_beta[beta]
                 pref_scale, sft_scale = loss_scales(mode, beta, beta0, lam)
                 total = combine_grads(raw_dpo, raw_sft, pref_scale, sft_scale)
                 adaptive, _full, _coef, _pre = adamw_hypothetical_update(
@@ -124,7 +134,7 @@ def main(argv=None) -> None:
                 )
                 updates[mode][beta] = adaptive
             for beta in adam_betas:
-                ref_adaptive = updates[mode][0.1]
+                ref_adaptive = updates[mode][beta0] if beta0 in updates[mode] else updates[mode][0.1]
                 direction_vals[(mode, beta)]["cos"].append(cosine(updates[mode][beta], ref_adaptive))
                 direction_vals[(mode, beta)]["flip"].append(
                     sign_flip_fraction(updates[mode][beta], ref_adaptive)

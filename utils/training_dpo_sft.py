@@ -15,12 +15,22 @@ import torch
 from torch.optim.lr_scheduler import LambdaLR
 
 from config.base_config import USE_CHAT_TEMPLATE
+from utils.dpo_sft_checkpoint import (
+    disk_snapshot,
+    estimate_next_write_bytes,
+    format_disk,
+    parse_step_list,
+    replace_latest,
+    require_free_space,
+    save_adapter_snapshot,
+)
 from utils.dpo_sft_grads import (
     adamw_hypothetical_update,
     combine_grads,
     cosine,
     enable_dropout_free_checkpointing,
-    flat_of,
+    grad_list_cosine,
+    grad_list_norm,
     l2_norm,
     restore_dropout,
     sign_flip_fraction,
@@ -29,14 +39,17 @@ from utils.dpo_sft_grads import (
 from utils.dpo_sft_schedule import linear_decay_factor
 from utils.dpo_sft_splits import ensure_fixed_splits, rows_to_batch, save_json
 from utils.losses.dpo_sft import (
+    LEGACY_NLL_CAP,
     LOG2,
     component_grads,
     compute_dpo_sft_loss,
     forward_pair_logps,
     loss_scales,
-    pair_nll_beta1,
+    pair_nll_beta1_exact_values,
+    pair_nll_beta1_legacy_values,
     reduce_losses,
 )
+from utils.metrics.val_kl_mc import KL_ESTIMATOR_VERSION
 
 ADAM_BETAS = (0.01, 0.1, 0.5)
 ADAM_MODES = ("standard_sft", "normalized_sft", "corrected_sft", "pure_dpo")
@@ -86,7 +99,13 @@ class _Csv:
             self._handle.flush()
 
     def write(self, row: Dict) -> None:
-        payload = {key: row.get(key, "") for key in self.fieldnames}
+        payload = {}
+        for key in self.fieldnames:
+            if key not in row or row[key] is None:
+                payload[key] = ""
+            else:
+                # Keep a real 0.0. Only a missing value becomes an empty cell.
+                payload[key] = row[key]
         self._writer.writerow(payload)
         self._handle.flush()
 
@@ -124,12 +143,13 @@ def _gpu_gb() -> float:
 
 
 def _grad_norm_and_clip(params, clip_norm: float):
-    sq = torch.zeros((), device="cpu")
+    sq = None
     for param in params:
         if param.grad is None:
             continue
-        sq = sq + param.grad.detach().float().cpu().pow(2).sum()
-    pre = float(torch.sqrt(sq))
+        piece = param.grad.detach().float().pow(2).sum()
+        sq = piece if sq is None else sq + piece
+    pre = 0.0 if sq is None else float(torch.sqrt(sq).detach().cpu())
     if clip_norm is None or clip_norm <= 0:
         return pre, 1.0
     coef = min(1.0, float(clip_norm) / (pre + 1e-6))
@@ -153,6 +173,37 @@ def _load_rng(blob: dict) -> None:
     np.random.set_state(blob["np_rng"])
     if blob.get("cuda_rng") and torch.cuda.is_available():
         torch.cuda.set_rng_state_all(blob["cuda_rng"])
+
+
+RESUME_KEYS = (
+    "model",
+    "dataset",
+    "seed",
+    "beta",
+    "beta0",
+    "sft_weight",
+    "loss_mode",
+    "batch_size",
+    "lr",
+    "max_steps",
+    "adam_eps",
+    "weight_decay",
+    "lora",
+    "logprob_precision",
+    "metrics_version",
+    "kl_estimator_version",
+)
+
+
+def resume_config_mismatches(previous: dict, current: dict) -> list:
+    """Old runs missing the v2 keys are incompatible with a new resume."""
+    mismatches = []
+    for key in RESUME_KEYS:
+        if key not in previous:
+            mismatches.append(f"{key}: saved=<missing> current={current.get(key)!r}")
+        elif previous.get(key) != current.get(key):
+            mismatches.append(f"{key}: saved={previous.get(key)!r} current={current.get(key)!r}")
+    return mismatches
 
 
 def _lora_record(policy_model) -> dict:
@@ -203,14 +254,16 @@ def train_dpo_sft(args) -> None:
 
     resume_adapter = load_from if resuming else None
     model_name = BASE_MODEL_CHOICES[args.base_model]
+    precision = getattr(args, "logprob_precision", "fp32")
     tokenizer, policy, ref, device = load_models_and_tokenizer(
         model_name,
         use_lora=True,
         lora_r=16,
         lora_alpha=32,
         resume_from=resume_adapter,
+        tokenizer_from=output_dir if resuming else None,
     )
-    if device != "cuda":
+    if device != "cuda" and not bool(getattr(args, "allow_cpu", False)):
         raise RuntimeError("DPO+SFT pilot training requires CUDA")
     policy.train()
     if not os.path.isfile(os.path.join(output_dir, "tokenizer.json")):
@@ -249,8 +302,11 @@ def train_dpo_sft(args) -> None:
         blob = torch.load(state_path, map_location="cpu", weights_only=False)
         start_step = int(blob["global_step"])
         elapsed_before = float(blob.get("elapsed_sec", 0.0))
-        for _ in range(start_step):
-            scheduler.step()
+        if "scheduler" in blob:
+            scheduler.load_state_dict(blob["scheduler"])
+        else:
+            for _ in range(start_step):
+                scheduler.step()
         _load_rng(blob)
         log(f"Resumed at global_step={start_step} from {load_from}")
 
@@ -281,6 +337,9 @@ def train_dpo_sft(args) -> None:
         "max_prompt_len": 768,
         "max_full_len": 1536,
         "precision": "bf16",
+        "logprob_precision": precision,
+        "kl_estimator_version": KL_ESTIMATOR_VERSION,
+        "metrics_version": "dpo_sft_v2",
         "optimizer": "AdamW",
         "adam_betas": [0.9, 0.999],
         "adam_eps": float(args.adam_eps),
@@ -297,7 +356,32 @@ def train_dpo_sft(args) -> None:
         "val_split_seed": splits["val_split_seed"],
         "log2": LOG2,
     }
-    save_json(os.path.join(output_dir, "config.json"), config)
+    config_path = os.path.join(output_dir, "config.json")
+    if resuming and os.path.isfile(config_path):
+        with open(config_path, encoding="utf-8") as handle:
+            previous = json.load(handle)
+        mismatches = resume_config_mismatches(previous, config)
+        if mismatches:
+            raise RuntimeError(
+                "resume config mismatch; refusing to overwrite results:\n" + "\n".join(mismatches)
+            )
+    lam_path = getattr(args, "lambda0_json", None)
+    if lam_path:
+        with open(lam_path, encoding="utf-8") as handle:
+            lam_payload = json.load(handle)
+        if float(lam_payload.get("lambda0", float("nan"))) != float(args.sft_weight):
+            raise RuntimeError(
+                f"sft-weight {args.sft_weight} does not match {lam_path} lambda0={lam_payload.get('lambda0')}"
+            )
+        if lam_payload.get("logprob_precision") not in (None, precision):
+            raise RuntimeError(
+                f"{lam_path} precision {lam_payload.get('logprob_precision')} != training precision {precision}"
+            )
+        if "model_seed" in lam_payload and int(lam_payload["model_seed"]) != int(args.seed):
+            raise RuntimeError(
+                f"{lam_path} model_seed {lam_payload['model_seed']} != training seed {args.seed}"
+            )
+    save_json(config_path, config)
     log("config " + json.dumps(config, sort_keys=True))
     log(
         "LoRA r={r} alpha={alpha} dropout={dropout} targets={targets}".format(
@@ -352,8 +436,14 @@ def train_dpo_sft(args) -> None:
         [
             "global_step",
             "beta",
+            "beta0",
             "loss_mode",
+            "batch",
+            "actual_lr",
+            "diagnostic_lr",
             "cos_adaptive_to_beta0",
+            "cos_full_update_to_beta0",
+            "cos_grad_to_beta0",
             "sign_flip_adaptive",
             "update_norm_adaptive",
             "update_norm_full",
@@ -367,16 +457,36 @@ def train_dpo_sft(args) -> None:
             "split",
             "n_pairs",
             "pair_nll_beta1",
+            "pair_nll_beta1_legacy",
+            "pair_nll_beta1_exact",
+            "pair_nll_legacy_cap_frac",
+            "pair_nll_exact_minus_legacy",
+            "pair_nll_median",
+            "pair_nll_p90",
+            "pair_nll_p99",
             "pair_accuracy",
+            "reference_adjusted_accuracy",
             "margin_mean",
             "margin_median",
+            "margin_std",
+            "margin_p10",
+            "margin_p90",
             "chosen_nll_per_token",
             "rejected_nll_per_token",
             "chosen_logps",
             "rejected_logps",
+            "chosen_logps_change_vs_ref",
+            "rejected_logps_change_vs_ref",
             "standard_dpo_loss",
             "centered_normalized_dpo_loss",
             "kl_per_token",
+            "kl_per_sequence",
+            "kl_total_tokens",
+            "kl_total_sequences",
+            "kl_generation_temperature",
+            "kl_generation_top_k",
+            "kl_generation_top_p",
+            "kl_estimator_version",
         ],
     )
 
@@ -413,8 +523,9 @@ def train_dpo_sft(args) -> None:
                 params,
                 beta=beta,
                 use_chat_template=USE_CHAT_TEMPLATE,
+                precision=precision,
             )
-            rows.append((flat_of(grad_dpo), flat_of(grad_sft), grad_dpo, grad_sft))
+            rows.append((grad_dpo, grad_sft))
         return rows
 
     def write_grad_row(step: int, adam_norm: float) -> None:
@@ -434,19 +545,19 @@ def train_dpo_sft(args) -> None:
             return component_on_batches(diag_batches, float(args.beta))
 
         packed = measure(_one)
-        for g_dpo, g_sft, _raw_dpo, _raw_sft in packed:
-            g_pref = pref_scale * g_dpo
-            g_sft_w = sft_scale * g_sft
-            total = g_pref + g_sft_w
-            g_dpo_norms.append(l2_norm(g_dpo))
-            g_sft_norms.append(l2_norm(g_sft))
-            g_pref_norms.append(l2_norm(g_pref))
-            g_sft_w_norms.append(l2_norm(g_sft_w))
-            denom = l2_norm(g_sft_w)
-            ratios.append(l2_norm(g_pref) / denom if denom > 0 else float("inf"))
-            cos_ds.append(cosine(g_dpo, g_sft))
-            cos_td.append(cosine(total, g_pref))
-            cos_ts.append(cosine(total, g_sft_w))
+        for raw_dpo, raw_sft in packed:
+            g_pref = combine_grads(raw_dpo, raw_sft, pref_scale, 0.0)
+            g_sft_w = combine_grads(raw_dpo, raw_sft, 0.0, sft_scale)
+            total = combine_grads(raw_dpo, raw_sft, pref_scale, sft_scale)
+            g_dpo_norms.append(grad_list_norm(raw_dpo))
+            g_sft_norms.append(grad_list_norm(raw_sft))
+            g_pref_norms.append(grad_list_norm(g_pref))
+            g_sft_w_norms.append(grad_list_norm(g_sft_w))
+            denom = grad_list_norm(g_sft_w)
+            ratios.append(grad_list_norm(g_pref) / denom if denom > 0 else float("inf"))
+            cos_ds.append(grad_list_cosine(raw_dpo, raw_sft))
+            cos_td.append(grad_list_cosine(total, g_pref))
+            cos_ts.append(grad_list_cosine(total, g_sft_w))
 
         def med(values):
             return float(np.median(np.asarray(values, dtype=np.float64)))
@@ -471,57 +582,96 @@ def train_dpo_sft(args) -> None:
         )
 
     def write_adam_direction(step: int) -> None:
+        betas = list(ADAM_BETAS)
+        beta0 = float(args.beta0)
+        if beta0 not in betas:
+            betas.append(beta0)
+        diagnostic_lr = float(args.lr)
+        actual_lr = float(optimizer.param_groups[0]["lr"])
+
         def _all():
             by_beta = {}
-            for beta in ADAM_BETAS:
-                by_beta[beta] = component_on_batches(diag_batches[:1], beta)
+            for beta in betas:
+                by_beta[beta] = component_on_batches(diag_batches, beta)
             return by_beta
 
         by_beta = measure(_all)
-        lr_now = float(optimizer.param_groups[0]["lr"])
-        # One diagnostic batch, mean is that batch. Compare modes at each beta
-        # against the same mode at beta0, on this checkpoint and optimizer state.
+        # Same checkpoint, batches, and Adam moments. diagnostic_lr stays args.lr
+        # even when the scheduler learning rate is 0.
         for mode in ADAM_MODES:
-            updates = {}
-            clips = {}
-            for beta in ADAM_BETAS:
-                _g_dpo, _g_sft, raw_dpo, raw_sft = by_beta[beta][0]
-                pref_scale, sft_scale = loss_scales(
-                    mode, beta, float(args.beta0), float(args.sft_weight)
-                )
-                total = combine_grads(raw_dpo, raw_sft, pref_scale, sft_scale)
-                adaptive, full, clip_coef, _pre = adamw_hypothetical_update(
-                    params,
-                    total,
-                    optimizer,
-                    lr=lr_now,
-                    clip_norm=float(args.grad_clip_norm),
-                )
-                updates[beta] = (adaptive, full)
-                clips[beta] = clip_coef
-            ref_adaptive = updates[0.1][0]
-            for beta in ADAM_BETAS:
-                adaptive, full = updates[beta]
-                adam_csv.write(
-                    {
+            per_batch = []
+            for batch_index in range(len(diag_batches)):
+                updates = {}
+                by_beta_total = {}
+                clips = {}
+                for beta in betas:
+                    raw_dpo, raw_sft = by_beta[beta][batch_index]
+                    pref_scale, sft_scale = loss_scales(
+                        mode, beta, beta0, float(args.sft_weight)
+                    )
+                    total = combine_grads(raw_dpo, raw_sft, pref_scale, sft_scale)
+                    adaptive, full, clip_coef, _pre = adamw_hypothetical_update(
+                        params,
+                        total,
+                        optimizer,
+                        lr=diagnostic_lr,
+                        clip_norm=float(args.grad_clip_norm),
+                    )
+                    updates[beta] = (adaptive, full)
+                    by_beta_total[beta] = total
+                    clips[beta] = clip_coef
+                ref_adaptive, ref_full = updates[beta0]
+                for beta in betas:
+                    adaptive, full = updates[beta]
+                    row = {
                         "global_step": step,
                         "beta": beta,
+                        "beta0": beta0,
                         "loss_mode": mode,
+                        "batch": batch_index,
+                        "actual_lr": actual_lr,
+                        "diagnostic_lr": diagnostic_lr,
                         "cos_adaptive_to_beta0": cosine(adaptive, ref_adaptive),
+                        "cos_full_update_to_beta0": cosine(full, ref_full),
+                        "cos_grad_to_beta0": grad_list_cosine(by_beta_total[beta], by_beta_total[beta0]),
                         "sign_flip_adaptive": sign_flip_fraction(adaptive, ref_adaptive),
                         "update_norm_adaptive": l2_norm(adaptive),
                         "update_norm_full": l2_norm(full),
                         "clip_coef": clips[beta],
                     }
-                )
-        log(f"[step {step}] adam_direction betas={list(ADAM_BETAS)} modes={list(ADAM_MODES)}")
+                    adam_csv.write(row)
+                    per_batch.append(row)
+            for beta in betas:
+                rows = [row for row in per_batch if row["beta"] == beta]
+                median_row = dict(rows[0])
+                median_row["batch"] = "median"
+                for key in (
+                    "cos_adaptive_to_beta0",
+                    "cos_full_update_to_beta0",
+                    "cos_grad_to_beta0",
+                    "sign_flip_adaptive",
+                    "update_norm_adaptive",
+                    "update_norm_full",
+                    "clip_coef",
+                ):
+                    median_row[key] = float(np.nanmedian([row[key] for row in rows]))
+                adam_csv.write(median_row)
+        log(
+            f"[step {step}] adam_direction betas={betas} modes={list(ADAM_MODES)} "
+            f"diagnostic_lr={diagnostic_lr:.3e} actual_lr={actual_lr:.3e}"
+        )
 
     @torch.no_grad()
-    def eval_indices(indices: Sequence[int]) -> dict:
+    def eval_indices(indices: Sequence[int], save_examples: bool = False) -> dict:
         sums = {key: 0.0 for key in (
-            "nll", "acc", "dpo", "centered", "chosen_lp", "rejected_lp", "chosen_nll", "rejected_nll"
+            "nll", "nll_exact", "acc", "ref_acc", "dpo", "centered",
+            "chosen_lp", "rejected_lp", "chosen_nll", "rejected_nll",
+            "chosen_change", "rejected_change", "cap", "gap",
         )}
         deltas = []
+        legacy_vals = []
+        exact_vals = []
+        example_rows = []
         n = 0
         bs = int(args.batch_size)
         for start in range(0, len(indices), bs):
@@ -533,6 +683,7 @@ def train_dpo_sft(args) -> None:
                 ref,
                 device,
                 use_chat_template=USE_CHAT_TEMPLATE,
+                precision=precision,
             )
             _loss, parts = reduce_losses(
                 chosen,
@@ -547,41 +698,100 @@ def train_dpo_sft(args) -> None:
                 sft_weight=0.0,
             )
             b = int(chosen.shape[0])
-            nll = pair_nll_beta1(chosen, rejected)
-            sums["nll"] += float(nll) * b
-            sums["acc"] += float(parts["accuracy"]) * b
+            legacy = pair_nll_beta1_legacy_values(chosen, rejected).detach().float().cpu()
+            exact = pair_nll_beta1_exact_values(chosen, rejected).detach().float().cpu()
+            diff = (chosen - rejected).detach().float().cpu()
+            delta = parts["delta"].detach().float().cpu()
+            sums["nll"] += float(legacy.sum())
+            sums["nll_exact"] += float(exact.sum())
+            sums["acc"] += float((diff > 0).float().sum())
+            sums["ref_acc"] += float((delta > 0).float().sum())
             sums["dpo"] += float(parts["dpo_mean"]) * b
             sums["centered"] += float(parts["centered_normalized_dpo"]) * b
-            sums["chosen_lp"] += float(parts["chosen_logps_mean"]) * b
-            sums["rejected_lp"] += float(parts["rejected_logps_mean"]) * b
+            sums["chosen_lp"] += float(chosen.detach().float().sum())
+            sums["rejected_lp"] += float(rejected.detach().float().sum())
             sums["chosen_nll"] += float(parts["sft_mean"]) * b
             sums["rejected_nll"] += float(parts["rejected_nll_mean"]) * b
-            deltas.append(parts["delta"].detach().float().cpu())
+            sums["chosen_change"] += float((chosen - ref_c).detach().float().sum())
+            sums["rejected_change"] += float((rejected - ref_r).detach().float().sum())
+            sums["cap"] += float((diff < -LEGACY_NLL_CAP).float().sum())
+            sums["gap"] += float((exact - legacy).sum())
+            deltas.append(delta)
+            legacy_vals.append(legacy)
+            exact_vals.append(exact)
+            if save_examples:
+                for j, index in enumerate(chunk):
+                    example_rows.append(
+                        {
+                            "index": int(index),
+                            "chosen_logps": float(chosen[j].detach().float()),
+                            "rejected_logps": float(rejected[j].detach().float()),
+                            "ref_chosen_logps": float(ref_c[j].detach().float()),
+                            "ref_rejected_logps": float(ref_r[j].detach().float()),
+                            "pair_nll_beta1_legacy": float(legacy[j]),
+                            "pair_nll_beta1_exact": float(exact[j]),
+                            "margin": float(delta[j]),
+                        }
+                    )
             n += b
         delta = torch.cat(deltas) if deltas else torch.zeros(0)
+        legacy_all = torch.cat(legacy_vals) if legacy_vals else torch.zeros(0)
+        exact_all = torch.cat(exact_vals) if exact_vals else torch.zeros(0)
         inv = 1.0 / max(1, n)
-        return {
+
+        def _quantile(values: torch.Tensor, q: float) -> float:
+            if values.numel() == 0:
+                return float("nan")
+            return float(torch.quantile(values, q))
+
+        metrics = {
             "n_pairs": n,
             "pair_nll_beta1": sums["nll"] * inv,
+            "pair_nll_beta1_legacy": sums["nll"] * inv,
+            "pair_nll_beta1_exact": sums["nll_exact"] * inv,
+            "pair_nll_legacy_cap_frac": sums["cap"] * inv,
+            "pair_nll_exact_minus_legacy": sums["gap"] * inv,
+            "pair_nll_median": _quantile(exact_all, 0.5),
+            "pair_nll_p90": _quantile(exact_all, 0.9),
+            "pair_nll_p99": _quantile(exact_all, 0.99),
             "pair_accuracy": sums["acc"] * inv,
+            "reference_adjusted_accuracy": sums["ref_acc"] * inv,
             "margin_mean": float(delta.mean()) if delta.numel() else float("nan"),
             "margin_median": float(delta.median()) if delta.numel() else float("nan"),
+            "margin_std": float(delta.std(unbiased=False)) if delta.numel() else float("nan"),
+            "margin_p10": _quantile(delta, 0.1),
+            "margin_p90": _quantile(delta, 0.9),
             "chosen_nll_per_token": sums["chosen_nll"] * inv,
             "rejected_nll_per_token": sums["rejected_nll"] * inv,
             "chosen_logps": sums["chosen_lp"] * inv,
             "rejected_logps": sums["rejected_lp"] * inv,
+            "chosen_logps_change_vs_ref": sums["chosen_change"] * inv,
+            "rejected_logps_change_vs_ref": sums["rejected_change"] * inv,
             "standard_dpo_loss": sums["dpo"] * inv,
             "centered_normalized_dpo_loss": sums["centered"] * inv,
         }
+        if save_examples:
+            metrics["_examples"] = example_rows
+        return metrics
 
-    def maybe_kl(step: int) -> str:
+    def maybe_kl(step: int) -> dict:
         run_end = step == int(args.max_steps) and int(args.max_steps) >= 500
+        empty = {
+            "kl_per_token": None,
+            "kl_per_sequence": None,
+            "kl_total_tokens": None,
+            "kl_total_sequences": None,
+            "kl_generation_temperature": None,
+            "kl_generation_top_k": None,
+            "kl_generation_top_p": None,
+            "kl_estimator_version": None,
+        }
         if args.skip_kl or not (step == 0 or run_end):
-            return ""
+            return empty
         from utils.metrics import estimate_val_kl_mc
 
-        prompts = [val_ds[i]["prompt"] for i in splits["kl_prompts"]]
-        log(f"[step {step}] validation KL_MC prompts={len(prompts)} samples=4")
+        prompts = [val_ds[i]["prompt"] for i in splits["kl_prompts"][: int(args.kl_prompts)]]
+        log(f"[step {step}] validation KL_MC prompts={len(prompts)} samples={int(args.kl_samples)}")
         with torch.no_grad():
             stats = estimate_val_kl_mc(
                 policy,
@@ -591,152 +801,239 @@ def train_dpo_sft(args) -> None:
                 device,
                 num_samples_per_prompt=int(args.kl_samples),
                 max_new_tokens=128,
+                temperature=1.0,
+                top_k=0,
+                top_p=1.0,
                 use_chat_template=USE_CHAT_TEMPLATE,
                 prompt_batch_size=4,
                 show_progress=False,
+                precision=precision,
+                log_fn=log,
             )
         torch.cuda.empty_cache()
-        return f"{stats['per_token']:.8g}"
+        log(
+            f"[step {step}] validation KL_MC per_token={stats['kl_per_token']:.8g} "
+            f"per_sequence={stats['kl_per_sequence']:.8g} "
+            f"tokens={int(stats['kl_total_tokens'])} seqs={int(stats['kl_total_sequences'])}"
+        )
+        return {key: stats[key] for key in empty}
 
     def validate(step: int) -> None:
-        policy.eval()
-        full = step == 0 or (step == int(args.max_steps) and int(args.max_steps) >= 500)
-        subset = list(splits["val_subset"])
-        cap = int(getattr(args, "max_val_pairs", 0) or 0)
-        if cap > 0:
-            subset = subset[:cap]
-        subsets = [("subset512", subset)]
-        if full:
-            everything = list(range(len(val_ds)))
+        def _run():
+            policy.eval()
+            full = step == 0 or (step == int(args.max_steps) and int(args.max_steps) >= 500)
+            subset = list(splits["val_subset"])
+            cap = int(getattr(args, "max_val_pairs", 0) or 0)
             if cap > 0:
-                everything = everything[:cap]
-            subsets.append(("full", everything))
-        kl = maybe_kl(step) if full else ""
-        for name, indices in subsets:
-            metrics = eval_indices(indices)
-            row = {"global_step": step, "split": name, "kl_per_token": kl if name == "full" else ""}
-            row.update(metrics)
-            val_csv.write(row)
-            log(
-                f"[step {step}] val {name} n={metrics['n_pairs']} "
-                f"pair_nll_beta1={metrics['pair_nll_beta1']:.4f} "
-                f"acc={metrics['pair_accuracy']:.4f} "
-                f"margin_mean={metrics['margin_mean']:.4f} "
-                f"chosen_nll={metrics['chosen_nll_per_token']:.4f}"
-            )
-        policy.train()
+                subset = subset[:cap]
+            subsets = [("subset512", subset)]
+            if full:
+                everything = list(range(len(val_ds)))
+                if cap > 0:
+                    everything = everything[:cap]
+                subsets.append(("full", everything))
+            kl = maybe_kl(step) if full else maybe_kl(-1)
+            for name, indices in subsets:
+                metrics = eval_indices(indices, save_examples=full)
+                examples = metrics.pop("_examples", None)
+                row = {"global_step": step, "split": name}
+                row.update(metrics)
+                # Write KL on every split of a step where KL was measured, including 0.0.
+                if kl["kl_per_token"] is not None:
+                    row.update(kl)
+                val_csv.write(row)
+                if examples is not None:
+                    import numpy as np
+
+                    payload = {key: np.asarray([item[key] for item in examples]) for key in examples[0]}
+                    np.savez_compressed(
+                        os.path.join(output_dir, f"val_examples_step{step:06d}_{name}.npz"),
+                        **payload,
+                    )
+                log(
+                    f"[step {step}] val {name} n={metrics['n_pairs']} "
+                    f"pair_nll_beta1={metrics['pair_nll_beta1']:.4f} "
+                    f"exact={metrics['pair_nll_beta1_exact']:.4f} "
+                    f"acc={metrics['pair_accuracy']:.4f} "
+                    f"margin_mean={metrics['margin_mean']:.4f} "
+                    f"chosen_nll={metrics['chosen_nll_per_token']:.4f}"
+                )
+            policy.train()
+
+        with _frozen_rng():
+            _run()
+
+    def _log_disk(next_write_bytes: int) -> None:
+        snap = disk_snapshot(output_dir)
+        log(format_disk(snap, next_write_bytes))
 
     def save_checkpoint(step: int) -> None:
-        os.makedirs(latest, exist_ok=True)
-        policy.save_pretrained(latest)
-        torch.save(optimizer.state_dict(), os.path.join(latest, "optimizer.pt"))
-        _save_rng(
-            os.path.join(latest, "trainer_state.pt"),
-            {"global_step": int(step), "elapsed_sec": elapsed()},
-        )
-        for name in (
-            "tokenizer.json",
-            "tokenizer_config.json",
-            "special_tokens_map.json",
-            "added_tokens.json",
-            "vocab.json",
-            "merges.txt",
-            "chat_template.jinja",
-        ):
-            stale = os.path.join(latest, name)
-            if os.path.isfile(stale):
-                os.remove(stale)
-        log(f"[step {step}] checkpoint {latest}")
+        adapter_guess = 140 * 1024 * 1024
+        latest_bytes = disk_snapshot(output_dir)["latest_bytes"]
+        next_write = estimate_next_write_bytes(latest_bytes, adapter_guess)
+        _log_disk(next_write)
+        require_free_space(output_dir, float(getattr(args, "min_free_disk_gb", 8.0)), next_write)
 
-    global_step = start_step
-    if global_step == 0:
-        validate(0)
-        if int(args.gradient_diagnostics_interval) > 0:
-            write_grad_row(0, float("nan"))
-            write_adam_direction(0)
-
-    log(
-        f"train_dpo_sft start mode={args.loss_mode} beta={args.beta} "
-        f"beta0={args.beta0} sft_weight={args.sft_weight} max_steps={args.max_steps} "
-        f"from_step={global_step}"
-    )
-    while global_step < int(args.max_steps):
-        batch = batch_at(global_step)
-        optimizer.zero_grad(set_to_none=True)
-        loss, parts = compute_dpo_sft_loss(
-            batch,
-            tokenizer,
-            policy,
-            ref,
-            device,
-            mode=args.loss_mode,
-            beta=float(args.beta),
-            beta0=float(args.beta0),
-            sft_weight=float(args.sft_weight),
-            use_chat_template=USE_CHAT_TEMPLATE,
-        )
-        if not torch.isfinite(loss):
-            log(f"[step {global_step}] non-finite loss {loss}")
-            raise RuntimeError(f"non-finite loss at step {global_step}")
-        loss.backward()
-        preclip, clip_coef = _grad_norm_and_clip(params, float(args.grad_clip_norm))
-        lr_used = float(optimizer.param_groups[0]["lr"])
-        track_update = (
-            args.gradient_diagnostics_interval > 0
-            and (global_step + 1) % int(args.gradient_diagnostics_interval) == 0
-        )
-        before = [p.detach().float().cpu().clone() for p in params] if track_update else None
-        optimizer.step()
-        scheduler.step()
-        adam_norm = float("nan")
-        if before is not None:
-            delta = []
-            for param, old in zip(params, before):
-                delta.append((param.detach().float().cpu() - old).reshape(-1))
-            adam_norm = l2_norm(torch.cat(delta))
-        global_step += 1
-        chosen_nll = float(parts["sft_mean"].detach())
-        row = {
-            "global_step": global_step,
-            "learning_rate": lr_used,
-            "total_loss": float(loss.detach()),
-            "standard_dpo_loss": float(parts["dpo_mean"].detach()),
-            "normalized_dpo_loss": float(parts["centered_normalized_dpo"].detach()),
-            "sft_loss": chosen_nll,
-            "chosen_logps": float(parts["chosen_logps_mean"].detach()),
-            "rejected_logps": float(parts["rejected_logps_mean"].detach()),
-            "chosen_nll_per_token": chosen_nll,
-            "rejected_nll_per_token": float(parts["rejected_nll_mean"].detach()),
-            "reference_adjusted_margin": float(parts["delta"].detach().mean()),
-            "preference_accuracy": float(parts["accuracy"].detach()),
-            "grad_norm_preclip": preclip,
-            "clip_coef": clip_coef,
-            "gpu_memory_gb": _gpu_gb(),
-            "elapsed_sec": elapsed(),
-        }
-        step_csv.write(row)
-        if global_step % int(args.log_every) == 0:
-            log(
-                f"[step {global_step}] lr={lr_used:.3e} loss={row['total_loss']:.4f} "
-                f"dpo={row['standard_dpo_loss']:.4f} sft={row['sft_loss']:.4f} "
-                f"margin={row['reference_adjusted_margin']:.4f} "
-                f"acc={row['preference_accuracy']:.3f} grad_norm={preclip:.4e} "
-                f"clip={clip_coef:.3f}"
+        def _write(tmp_dir: str) -> None:
+            policy.save_pretrained(tmp_dir)
+            torch.save(optimizer.state_dict(), os.path.join(tmp_dir, "optimizer.pt"))
+            _save_rng(
+                os.path.join(tmp_dir, "trainer_state.pt"),
+                {
+                    "global_step": int(step),
+                    "elapsed_sec": elapsed(),
+                    "scheduler": scheduler.state_dict(),
+                },
             )
-        if track_update:
-            write_grad_row(global_step, adam_norm)
-        if global_step in (100, 250, 500) or (
-            global_step == int(args.max_steps) and global_step in (100, 250, 500)
-        ):
-            write_adam_direction(global_step)
-        if global_step % int(args.val_every) == 0 or global_step == int(args.max_steps):
-            validate(global_step)
-        if global_step % 10 == 0 or global_step == int(args.max_steps):
-            save_checkpoint(global_step)
+            for name in (
+                "tokenizer.json",
+                "tokenizer_config.json",
+                "special_tokens_map.json",
+                "added_tokens.json",
+                "vocab.json",
+                "merges.txt",
+                "chat_template.jinja",
+            ):
+                stale = os.path.join(tmp_dir, name)
+                if os.path.isfile(stale):
+                    os.remove(stale)
+
+        replace_latest(output_dir, _write)
+        log(f"[step {step}] checkpoint {latest}")
+        adapter_steps = parse_step_list(getattr(args, "save_adapter_steps", "200,300,500"))
+        if int(step) in adapter_steps:
+            save_adapter_snapshot(
+                policy,
+                output_dir,
+                step,
+                {
+                    "global_step": int(step),
+                    "loss_mode": args.loss_mode,
+                    "beta": float(args.beta),
+                    "seed": int(args.seed),
+                },
+            )
+            log(f"[step {step}] adapter snapshot")
+
+    pref_scale, sft_scale = loss_scales(
+        args.loss_mode, float(args.beta), float(args.beta0), float(args.sft_weight)
+    )
+    log(
+        f"lambda0={float(args.sft_weight):.8g} effective_sft_weight={sft_scale:.8g} "
+        f"preference_scale={pref_scale:.8g} sft_scale={sft_scale:.8g} "
+        f"logprob_precision={precision}"
+    )
+    global_step = start_step
+
+    def _train_loop() -> None:
+        nonlocal global_step
+        _log_disk(estimate_next_write_bytes(0, 140 * 1024 * 1024))
+        require_free_space(
+            output_dir,
+            float(getattr(args, "min_free_disk_gb", 8.0)),
+            estimate_next_write_bytes(0, 140 * 1024 * 1024),
+        )
+        if global_step == 0:
+            validate(0)
+            if int(args.gradient_diagnostics_interval) > 0:
+                write_grad_row(0, float("nan"))
+                write_adam_direction(0)
+        log(
+            f"train_dpo_sft start mode={args.loss_mode} beta={args.beta} "
+            f"beta0={args.beta0} sft_weight={args.sft_weight} max_steps={args.max_steps} "
+            f"from_step={global_step}"
+        )
+        while global_step < int(args.max_steps):
+            batch = batch_at(global_step)
+            optimizer.zero_grad(set_to_none=True)
+            loss, parts = compute_dpo_sft_loss(
+                batch,
+                tokenizer,
+                policy,
+                ref,
+                device,
+                mode=args.loss_mode,
+                beta=float(args.beta),
+                beta0=float(args.beta0),
+                sft_weight=float(args.sft_weight),
+                use_chat_template=USE_CHAT_TEMPLATE,
+                precision=precision,
+            )
+            if not torch.isfinite(loss):
+                log(f"[step {global_step}] non-finite loss {loss}")
+                raise RuntimeError(f"non-finite loss at step {global_step}")
+            loss.backward()
+            preclip, clip_coef = _grad_norm_and_clip(params, float(args.grad_clip_norm))
+            lr_used = float(optimizer.param_groups[0]["lr"])
+            track_update = (
+                args.gradient_diagnostics_interval > 0
+                and (global_step + 1) % int(args.gradient_diagnostics_interval) == 0
+            )
+            before = [p.detach().float().clone() for p in params] if track_update else None
+            optimizer.step()
+            scheduler.step()
+            adam_norm = float("nan")
+            if before is not None:
+                sq = None
+                for param, old in zip(params, before):
+                    piece = (param.detach().float() - old).pow(2).sum()
+                    sq = piece if sq is None else sq + piece
+                adam_norm = 0.0 if sq is None else float(torch.sqrt(sq).detach().cpu())
+            global_step += 1
+            chosen_nll = float(parts["sft_mean"].detach())
+            row = {
+                "global_step": global_step,
+                "learning_rate": lr_used,
+                "total_loss": float(loss.detach()),
+                "standard_dpo_loss": float(parts["dpo_mean"].detach()),
+                "normalized_dpo_loss": float(parts["centered_normalized_dpo"].detach()),
+                "sft_loss": chosen_nll,
+                "chosen_logps": float(parts["chosen_logps_mean"].detach()),
+                "rejected_logps": float(parts["rejected_logps_mean"].detach()),
+                "chosen_nll_per_token": chosen_nll,
+                "rejected_nll_per_token": float(parts["rejected_nll_mean"].detach()),
+                "reference_adjusted_margin": float(parts["delta"].detach().mean()),
+                "preference_accuracy": float(parts["accuracy"].detach()),
+                "grad_norm_preclip": preclip,
+                "clip_coef": clip_coef,
+                "gpu_memory_gb": _gpu_gb(),
+                "elapsed_sec": elapsed(),
+            }
+            step_csv.write(row)
+            if global_step % int(args.log_every) == 0:
+                log(
+                    f"[step {global_step}] lr={lr_used:.3e} loss={row['total_loss']:.4f} "
+                    f"dpo={row['standard_dpo_loss']:.4f} sft={row['sft_loss']:.4f} "
+                    f"margin={row['reference_adjusted_margin']:.4f} "
+                    f"acc={row['preference_accuracy']:.3f} grad_norm={preclip:.4e} "
+                    f"clip={clip_coef:.3f}"
+                )
+            if track_update:
+                write_grad_row(global_step, adam_norm)
+            if global_step in (100, 250, 500):
+                write_adam_direction(global_step)
+            if global_step % int(args.val_every) == 0 or global_step == int(args.max_steps):
+                validate(global_step)
+            save_every = int(getattr(args, "save_every", 50))
+            if global_step % save_every == 0 or global_step == int(args.max_steps):
+                save_checkpoint(global_step)
+
+    try:
+        _train_loop()
+    except Exception as exc:
+        log(f"Run status: FAIL {type(exc).__name__}: {exc}")
+        step_csv.close()
+        grad_csv.close()
+        adam_csv.close()
+        val_csv.close()
+        raise
 
     log("Run status: SUCCESS")
     log(f"Run duration: {elapsed() / 3600.0:.2f}h")
+    log(f"max_vram_gb={_gpu_gb():.3f}")
+    _log_disk(0)
     step_csv.close()
     grad_csv.close()
     adam_csv.close()
     val_csv.close()
+

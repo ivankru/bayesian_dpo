@@ -149,7 +149,8 @@ def plot(diag_dir: str, runs_root: str, out_dir: str) -> None:
                 [_float(row, "global_step") for row in rows],
                 [_float(row, key) for row in rows],
                 color=COLORS.get(config["loss_mode"], "black"),
-                marker="o",
+                marker={0.01: "o", 0.1: "s", 0.5: "D"}.get(float(config["beta"]), "o"),
+                linestyle={0.01: "-", 0.1: "--", 0.5: ":"}.get(float(config["beta"]), "-"),
                 label=f"{config['loss_mode']} β={config['beta']}",
             )
         ax.set_title(title)
@@ -202,7 +203,8 @@ def plot(diag_dir: str, runs_root: str, out_dir: str) -> None:
         path = os.path.join(run_dir, "val_metrics.csv")
         if not os.path.isfile(path):
             continue
-        rows = [row for row in _read(path) if row.get("split") == "full" or row.get("split") == "subset512"]
+        # One split only. Mixing full and subset512 overwrites the same global_step.
+        rows = [row for row in _read(path) if row.get("split") == "subset512"]
         by_beta.setdefault(float(config["beta"]), {})[config["loss_mode"]] = rows
     for beta, modes in sorted(by_beta.items()):
         if "normalized_sft" not in modes or "corrected_sft" not in modes:
@@ -231,7 +233,7 @@ def main(argv=None) -> None:
     parser.add_argument("--diag-dir", default=os.path.dirname(__file__))
     parser.add_argument(
         "--runs-root",
-        default="/home/jovyan/kruzhilov/soft_dpo/checkpoints/hsteer/4b/dpo_sft_coupling",
+        default="/home/jovyan/kruzhilov/soft_dpo/checkpoints/hsteer/4b/dpo_sft_coupling_v2",
     )
     parser.add_argument("--out-dir", default=None)
     args = parser.parse_args(argv)

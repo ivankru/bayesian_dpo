@@ -8,6 +8,8 @@ import torch
 import torch.nn.functional as F
 from tqdm import tqdm
 
+LOGPROB_PRECISIONS = ("fp32", "legacy")
+
 
 def _apply_chat_template_ids(tokenizer, user_content: str) -> List[int]:
     """Qwen-Instruct chat prefix up to assistant generation start (includes assistant header)."""
@@ -21,6 +23,59 @@ def _apply_chat_template_ids(tokenizer, user_content: str) -> List[int]:
     return list(out)
 
 
+def _check_precision(precision: str) -> str:
+    if precision not in LOGPROB_PRECISIONS:
+        raise ValueError(f"precision must be one of {LOGPROB_PRECISIONS}, got {precision!r}")
+    return precision
+
+
+def response_token_logprobs(
+    logits_row: torch.Tensor,
+    token_id: torch.Tensor,
+    *,
+    precision: str = "fp32",
+) -> torch.Tensor:
+    """Log-probability of one token. fp32 does log_softmax in float32."""
+    precision = _check_precision(precision)
+    row = logits_row.float() if precision == "fp32" else logits_row
+    return torch.log_softmax(row, dim=-1).gather(-1, token_id.view(1)).squeeze(-1)
+
+
+def sum_response_logprobs(
+    logits: torch.Tensor,
+    input_ids: torch.Tensor,
+    start: int,
+    eff: int,
+    *,
+    precision: str = "fp32",
+    chunk_size: int = 64,
+) -> torch.Tensor:
+    """Sum response-token log-probs.
+
+    ``fp32`` runs log_softmax on float32 chunks of the response, not on a full
+    batch-by-vocab copy of the sequence. The returned scalar is float32.
+    ``legacy`` keeps the previous dtype through log_softmax and ``sum()``.
+    """
+    precision = _check_precision(precision)
+    if start < 1 or start >= eff:
+        zero = logits.new_zeros((), dtype=torch.float32 if precision == "fp32" else logits.dtype)
+        return zero
+    pieces = []
+    for left in range(start, eff, int(chunk_size)):
+        right = min(eff, left + int(chunk_size))
+        rows = logits[left - 1 : right - 1]
+        ids = input_ids[left:right]
+        if precision == "fp32":
+            rows = rows.float()
+        logprobs = torch.log_softmax(rows, dim=-1)
+        token_lp = logprobs.gather(-1, ids.unsqueeze(-1)).squeeze(-1)
+        pieces.append(token_lp)
+    token_lp = torch.cat(pieces, dim=0)
+    if precision == "fp32":
+        return token_lp.sum(dtype=torch.float32)
+    return token_lp.sum()
+
+
 def get_logps(
     model,
     tokenizer,
@@ -31,6 +86,7 @@ def get_logps(
     max_full_len: int = 1024,
     use_chat_template: bool = False,
     return_lengths: bool = False,
+    precision: str = "legacy",
 ) -> torch.Tensor | tuple[torch.Tensor, torch.Tensor]:
     """
     log p(response | prompt) = sum of token log-probs on the response.
@@ -45,7 +101,15 @@ def get_logps(
     user turn (serialized prompt string), then assistant response tokens
     with add_special_tokens=False to preserve BPE boundaries. Log-probs sum
     only over the response suffix, not the chat prefix.
+
+    precision="fp32" accumulates the sum in float32. precision="legacy" keeps
+    the previous dtype, including bfloat16 summation. The default stays
+    ``legacy`` so callers that omit the argument keep the previous numbers.
+    The DPO+SFT pilot passes ``fp32`` explicitly.
     """
+    precision = _check_precision(precision)
+    out_dtype = torch.float32 if precision == "fp32" else None
+
     if not use_chat_template:
         prompt_batch = tokenizer(
             prompts,
@@ -69,7 +133,6 @@ def get_logps(
 
         outputs = model(**full_batch)
         logits = outputs.logits
-        logprobs = F.log_softmax(logits, dim=-1)
 
         input_ids = full_batch["input_ids"]
         attention_mask = full_batch["attention_mask"]
@@ -81,19 +144,19 @@ def get_logps(
             pl = prompt_lengths[i].item()
             start = pl
             eff = int(attention_mask[i].sum().item())
-
+            logp_list.append(
+                sum_response_logprobs(
+                    logits[i], input_ids[i], start, eff, precision=precision
+                )
+            )
             if start < 1 or start >= eff:
-                logp_list.append(logprobs[i, 0, 0] * 0)
                 length_list.append(0)
-                continue
-
-            lp = logprobs[i, start - 1 : eff - 1, :]
-            ids = input_ids[i, start:eff]
-            lp_tokens = lp.gather(-1, ids.unsqueeze(-1)).squeeze(-1)
-            logp_list.append(lp_tokens.sum())
-            length_list.append(int(ids.numel()))
+            else:
+                length_list.append(int(input_ids[i, start:eff].numel()))
 
         logps = torch.stack(logp_list, dim=0)
+        if out_dtype is not None:
+            logps = logps.to(dtype=out_dtype)
         if return_lengths:
             return logps, torch.as_tensor(length_list, dtype=torch.long, device=device)
         return logps
@@ -143,7 +206,6 @@ def get_logps(
 
     outputs = model(input_ids=input_ids, attention_mask=attention_mask)
     logits = outputs.logits
-    logprobs = F.log_softmax(logits, dim=-1)
 
     logp_list = []
     length_list = []
@@ -151,17 +213,19 @@ def get_logps(
         eff = int(attention_mask[i].sum().item())
         start = batch_prefix_lens[i]
         start = min(start, eff)
+        logp_list.append(
+            sum_response_logprobs(
+                logits[i], input_ids[i], start, eff, precision=precision
+            )
+        )
         if start < 1 or start >= eff:
-            logp_list.append(logprobs[i, 0, 0] * 0)
             length_list.append(0)
-            continue
-        lp = logprobs[i, start - 1 : eff - 1, :]
-        ids = input_ids[i, start:eff]
-        lp_tokens = lp.gather(-1, ids.unsqueeze(-1)).squeeze(-1)
-        logp_list.append(lp_tokens.sum())
-        length_list.append(int(ids.numel()))
+        else:
+            length_list.append(int(input_ids[i, start:eff].numel()))
 
     logps = torch.stack(logp_list, dim=0)
+    if out_dtype is not None:
+        logps = logps.to(dtype=out_dtype)
     if return_lengths:
         return logps, torch.as_tensor(length_list, dtype=torch.long, device=device)
     return logps
@@ -176,6 +240,7 @@ def eval_pairwise_accuracy(
     max_full_len: int = 1024,
     use_chat_template: bool = False,
     desc: Optional[str] = None,
+    precision: str = "legacy",
 ):
     """Fraction of pairs where the model prefers chosen over rejected."""
     policy_model.eval()
@@ -197,6 +262,7 @@ def eval_pairwise_accuracy(
                 max_prompt_len,
                 max_full_len,
                 use_chat_template=use_chat_template,
+                precision=precision,
             )
             s_r = get_logps(
                 policy_model,
@@ -207,6 +273,7 @@ def eval_pairwise_accuracy(
                 max_prompt_len,
                 max_full_len,
                 use_chat_template=use_chat_template,
+                precision=precision,
             )
 
             preds = s_c > s_r
@@ -225,8 +292,17 @@ def eval_pairwise_nll(
     max_full_len: int = 1024,
     use_chat_template: bool = False,
     desc: Optional[str] = None,
+    precision: str = "legacy",
+    nll_impl: str = "legacy",
 ):
-    """Pairwise NLL over all samples (chosen vs rejected). Aggregate as sum(NLL) / num samples, not per-batch mean."""
+    """Pairwise NLL over all samples (chosen vs rejected). Aggregate as sum(NLL) / num samples, not per-batch mean.
+
+    ``nll_impl="legacy"`` keeps ``-log(sigmoid(diff)+1e-12)``.
+    ``nll_impl="exact"`` uses ``softplus(-diff)``.
+    The default stays legacy so older callers keep the previous number.
+    """
+    if nll_impl not in ("legacy", "exact"):
+        raise ValueError(f"nll_impl must be legacy or exact, got {nll_impl!r}")
     policy_model.eval()
     total_nll = 0.0
     total_count = 0
@@ -246,6 +322,7 @@ def eval_pairwise_nll(
                 max_prompt_len,
                 max_full_len,
                 use_chat_template=use_chat_template,
+                precision=precision,
             )
             s_r = get_logps(
                 policy_model,
@@ -256,11 +333,15 @@ def eval_pairwise_nll(
                 max_prompt_len,
                 max_full_len,
                 use_chat_template=use_chat_template,
+                precision=precision,
             )
 
             diff = beta * (s_c - s_r)
-            q = torch.sigmoid(diff)
-            nll = -torch.log(q + 1e-12)
+            if nll_impl == "exact":
+                nll = F.softplus(-diff.float())
+            else:
+                q = torch.sigmoid(diff)
+                nll = -torch.log(q + 1e-12)
             total_nll += nll.sum().item()
             total_count += nll.numel()
     return total_nll / max(1, total_count)

@@ -38,6 +38,13 @@ def parse_args(argv=None):
     parser.add_argument("--kl-samples", type=int, default=4)
     parser.add_argument("--log-every", type=int, default=10)
     parser.add_argument("--skip-kl", action="store_true")
+    parser.add_argument("--save-every", type=int, default=50)
+    parser.add_argument("--save-adapter-steps", default="200,300,500")
+    parser.add_argument("--min-free-disk-gb", type=float, default=8.0)
+    parser.add_argument("--checkpoint-keep-last", type=int, default=1)
+    parser.add_argument("--logprob-precision", choices=("fp32", "legacy"), default="fp32")
+    parser.add_argument("--lambda0-json", default=None)
+    parser.add_argument("--allow-cpu", action="store_true")
     parser.add_argument(
         "--max-val-pairs",
         type=int,

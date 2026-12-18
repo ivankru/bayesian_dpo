@@ -18,6 +18,8 @@ def parse_args(argv=None):
     parser.add_argument("--batch-size", type=int, default=24)
     parser.add_argument("--n-batches", type=int, default=N_CALIBRATION_BATCHES)
     parser.add_argument("--base-model", default="4b")
+    parser.add_argument("--seed", type=int, default=43)
+    parser.add_argument("--logprob-precision", choices=("fp32", "legacy"), default="fp32")
     parser.add_argument("--output", default=None)
     return parser.parse_args(argv)
 
@@ -31,10 +33,9 @@ def main(argv=None) -> None:
     from utils.config import BASE_MODEL_CHOICES
     from utils.datasets import build_dpo_datasets
     from utils.dpo_sft_grads import (
-        cosine,
         enable_dropout_free_checkpointing,
-        flat_of,
-        l2_norm,
+        grad_list_cosine,
+        grad_list_norm,
         trainable_parameters,
     )
     from utils.dpo_sft_splits import rows_to_batch
@@ -45,8 +46,11 @@ def main(argv=None) -> None:
     if not torch.cuda.is_available():
         raise SystemExit("calibrate_lambda.py needs a CUDA GPU. It does not update the model.")
     here = os.path.dirname(os.path.abspath(__file__))
-    out_path = args.output or os.path.join(here, "lambda0.json")
-    set_seed(0)
+    out_path = args.output or os.path.join(here, "lambda0_v2.json")
+    historical = os.path.abspath(os.path.join(here, "lambda0.json"))
+    if os.path.abspath(out_path) == historical:
+        raise SystemExit("refusing to overwrite historical lambda0.json")
+    set_seed(int(args.seed))
     train_ds, val_ds = build_dpo_datasets()
     splits = ensure_fixed_splits(
         os.path.join(here, "fixed_split.json"),
@@ -71,18 +75,17 @@ def main(argv=None) -> None:
             params,
             beta=float(args.beta0),
             use_chat_template=USE_CHAT_TEMPLATE,
+            precision=args.logprob_precision,
         )
-        g_dpo = flat_of(grad_dpo)
-        g_sft = flat_of(grad_sft)
-        gd = l2_norm(g_dpo)
-        gs = l2_norm(g_sft)
+        gd = grad_list_norm(grad_dpo)
+        gs = grad_list_norm(grad_sft)
         rows.append(
             {
                 "batch": index,
                 "G_dpo": gd,
                 "G_sft": gs,
                 "ratio": gd / gs if gs > 0 else float("inf"),
-                "cosine": cosine(g_dpo, g_sft),
+                "cosine": grad_list_cosine(grad_dpo, grad_sft),
             }
         )
         print(
@@ -95,11 +98,35 @@ def main(argv=None) -> None:
     gd = np.asarray([row["G_dpo"] for row in rows], dtype=np.float64)
     gs = np.asarray([row["G_sft"] for row in rows], dtype=np.float64)
     cos = np.asarray([row["cosine"] for row in rows], dtype=np.float64)
+    lambda0 = float(np.median(ratios))
+    if not np.isfinite(lambda0) or lambda0 <= 0:
+        raise RuntimeError(f"lambda0 must be finite and > 0, got {lambda0}")
+    import hashlib
+    import subprocess
+
+    index_blob = json.dumps(splits["train_batches"], separators=(",", ":")).encode("utf-8")
+    try:
+        git_commit = subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=os.path.abspath(os.path.join(here, "..", "..")), text=True
+        ).strip()
+    except Exception:
+        git_commit = ""
+    model_name = BASE_MODEL_CHOICES[args.base_model]
+    revision = getattr(getattr(policy, "config", None), "_commit_hash", None)
     payload = {
-        "lambda0": float(np.median(ratios)),
+        "lambda0": lambda0,
+        "model": model_name,
+        "model_revision": revision,
+        "model_seed": int(args.seed),
+        "calibration_seed": int(splits["calibration_seed"]),
         "beta0": float(args.beta0),
         "n_batches": len(rows),
         "batch_size": int(args.batch_size),
+        "logprob_precision": args.logprob_precision,
+        "lora": {"r": 16, "alpha": 32, "dropout": 0.05},
+        "git_commit": git_commit,
+        "fixed_index_sha256": hashlib.sha256(index_blob).hexdigest(),
+        "historical_lambda0": 6.7026549053672895,
         "mean_G_dpo": float(gd.mean()),
         "median_G_dpo": float(np.median(gd)),
         "mean_G_sft": float(gs.mean()),

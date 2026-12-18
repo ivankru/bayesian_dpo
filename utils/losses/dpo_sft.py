@@ -118,14 +118,37 @@ def reduce_losses(
     return loss, parts
 
 
+LEGACY_NLL_CAP = -math.log(1e-12)
+
+
+def pair_nll_beta1_legacy_values(
+    chosen_logps: torch.Tensor, rejected_logps: torch.Tensor
+) -> torch.Tensor:
+    """Per-pair legacy NLL at beta_eval=1: -log(sigmoid(diff) + 1e-12)."""
+    diff = _as_fp32(chosen_logps) - _as_fp32(rejected_logps)
+    q = torch.sigmoid(diff)
+    return -torch.log(q + 1e-12)
+
+
+def pair_nll_beta1_exact_values(
+    chosen_logps: torch.Tensor, rejected_logps: torch.Tensor
+) -> torch.Tensor:
+    """Per-pair exact NLL at beta_eval=1: softplus(-diff) = -log sigmoid(diff)."""
+    diff = (_as_fp32(chosen_logps) - _as_fp32(rejected_logps)).float()
+    return F.softplus(-diff)
+
+
 def pair_nll_beta1(chosen_logps: torch.Tensor, rejected_logps: torch.Tensor) -> torch.Tensor:
     """Existing validation pair NLL at beta_eval=1: mean -log sigmoid(s_c - s_r).
 
     Matches ``eval_pairwise_nll`` (no reference model, epsilon 1e-12 inside the log).
+    The field ``pair_nll_beta1`` keeps this legacy value.
     """
-    diff = _as_fp32(chosen_logps) - _as_fp32(rejected_logps)
-    q = torch.sigmoid(diff)
-    return (-torch.log(q + 1e-12)).mean()
+    return pair_nll_beta1_legacy_values(chosen_logps, rejected_logps).mean()
+
+
+def pair_nll_beta1_exact(chosen_logps: torch.Tensor, rejected_logps: torch.Tensor) -> torch.Tensor:
+    return pair_nll_beta1_exact_values(chosen_logps, rejected_logps).mean()
 
 
 def theory_R(mode: str, beta: float, beta0: float = 0.1) -> float:
@@ -149,6 +172,7 @@ def forward_pair_logps(
     device: str,
     *,
     use_chat_template: bool,
+    precision: str = "fp32",
 ) -> Tuple[torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor, torch.Tensor]:
     """Four ``get_logps`` calls. SFT reuses the chosen policy log-probabilities."""
     from utils.metrics import get_logps
@@ -167,6 +191,7 @@ def forward_pair_logps(
         MAX_FULL_LEN,
         use_chat_template=use_chat_template,
         return_lengths=True,
+        precision=precision,
     )
     rejected_logps, rejected_length = get_logps(
         policy_model,
@@ -178,6 +203,7 @@ def forward_pair_logps(
         MAX_FULL_LEN,
         use_chat_template=use_chat_template,
         return_lengths=True,
+        precision=precision,
     )
     with torch.no_grad():
         ref_chosen, _ = get_logps(
@@ -190,6 +216,7 @@ def forward_pair_logps(
             MAX_FULL_LEN,
             use_chat_template=use_chat_template,
             return_lengths=True,
+            precision=precision,
         )
         ref_rejected, _ = get_logps(
             ref_model,
@@ -201,6 +228,7 @@ def forward_pair_logps(
             MAX_FULL_LEN,
             use_chat_template=use_chat_template,
             return_lengths=True,
+            precision=precision,
         )
     return chosen_logps, rejected_logps, ref_chosen, ref_rejected, chosen_length, rejected_length
 
@@ -226,6 +254,7 @@ def component_grads(
     *,
     beta: float,
     use_chat_template: bool,
+    precision: str = "fp32",
 ):
     """Gradients of mean DPO and mean SFT at ``beta``. Restores any previous ``.grad``."""
     chosen, rejected, ref_c, ref_r, chosen_len, rejected_len = forward_pair_logps(
@@ -235,6 +264,7 @@ def component_grads(
         ref_model,
         device,
         use_chat_template=use_chat_template,
+        precision=precision,
     )
     loss, parts = reduce_losses(
         chosen,
@@ -272,6 +302,7 @@ def compute_dpo_sft_loss(
     beta0: float,
     sft_weight: float,
     use_chat_template: bool,
+    precision: str = "fp32",
 ) -> Tuple[torch.Tensor, Dict[str, torch.Tensor]]:
     logps = forward_pair_logps(
         batch,
@@ -280,6 +311,7 @@ def compute_dpo_sft_loss(
         ref_model,
         device,
         use_chat_template=use_chat_template,
+        precision=precision,
     )
     return reduce_losses(
         *logps,

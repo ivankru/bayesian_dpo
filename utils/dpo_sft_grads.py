@@ -46,21 +46,63 @@ def _flatten(chunks: Iterable[torch.Tensor]) -> torch.Tensor:
 def l2_norm(flat: torch.Tensor) -> float:
     if flat.numel() == 0:
         return 0.0
-    return float(torch.linalg.vector_norm(flat))
+    return float(torch.linalg.vector_norm(flat.float()))
+
+
+def grad_list_norm(grads: Sequence[Optional[torch.Tensor]]) -> float:
+    """L2 norm from per-parameter squares. Does not build one flat CPU vector."""
+    total = None
+    for grad in grads:
+        if grad is None:
+            continue
+        piece = grad.detach().float().pow(2).sum()
+        total = piece if total is None else total + piece
+    if total is None:
+        return 0.0
+    return float(torch.sqrt(total).detach().cpu())
+
+
+def grad_list_dot(left: Sequence[Optional[torch.Tensor]], right: Sequence[Optional[torch.Tensor]]) -> float:
+    total = None
+    for a, b in zip(left, right):
+        if a is None or b is None:
+            continue
+        piece = (a.detach().float() * b.detach().float()).sum()
+        total = piece if total is None else total + piece
+    if total is None:
+        return 0.0
+    return float(total.detach().cpu())
+
+
+def grad_list_cosine(left: Sequence[Optional[torch.Tensor]], right: Sequence[Optional[torch.Tensor]]) -> float:
+    na = grad_list_norm(left)
+    nb = grad_list_norm(right)
+    if na == 0.0 or nb == 0.0:
+        return float("nan")
+    return grad_list_dot(left, right) / (na * nb)
 
 
 def cosine(a: torch.Tensor, b: torch.Tensor) -> float:
-    na = torch.linalg.vector_norm(a)
-    nb = torch.linalg.vector_norm(b)
+    na = torch.linalg.vector_norm(a.float())
+    nb = torch.linalg.vector_norm(b.float())
     if float(na) == 0.0 or float(nb) == 0.0:
         return float("nan")
     return float(torch.dot(a.float(), b.float()) / (na * nb))
 
 
 def sign_flip_fraction(a: torch.Tensor, b: torch.Tensor) -> float:
+    """Share of active coordinates whose signs differ.
+
+    A coordinate is active when at least one of the two updates is nonzero.
+    Coordinates that are zero in both updates are ignored.
+    """
     if a.numel() == 0:
         return float("nan")
-    return float((torch.sign(a) != torch.sign(b)).float().mean())
+    active = (a != 0) | (b != 0)
+    if int(active.sum().item()) == 0:
+        return float("nan")
+    flipped = torch.sign(a[active]) != torch.sign(b[active])
+    return float(flipped.float().mean())
 
 
 def _step_value(state_step) -> int:
@@ -115,9 +157,9 @@ def adamw_hypothetical_update(
     raw = []
     for param, grad in zip(params, grads):
         if grad is None:
-            raw.append(torch.zeros(param.numel(), dtype=torch.float32))
+            raw.append(torch.zeros(param.numel(), dtype=torch.float32, device=param.device))
         else:
-            raw.append(grad.detach().float().reshape(-1).cpu())
+            raw.append(grad.detach().float().reshape(-1))
     flat = torch.cat(raw) if raw else torch.zeros(0)
     preclip = l2_norm(flat)
     coef = clip_coefficient(flat, clip_norm)
@@ -126,6 +168,12 @@ def adamw_hypothetical_update(
     offset = 0
     for param, grad in zip(params, grads):
         n = param.numel()
+        # AdamW skips a parameter whose grad is None, including weight decay.
+        if grad is None:
+            adaptive_parts.append(torch.zeros(n, dtype=torch.float32))
+            full_parts.append(torch.zeros(n, dtype=torch.float32))
+            offset += n
+            continue
         g = flat[offset : offset + n] * coef
         offset += n
         g = g.to(device=param.device, dtype=torch.float32).view_as(param)
@@ -135,11 +183,11 @@ def adamw_hypothetical_update(
         if exp_avg is None:
             exp_avg = torch.zeros_like(param, dtype=torch.float32)
         else:
-            exp_avg = exp_avg.detach().float()
+            exp_avg = exp_avg.detach().float().clone()
         if exp_avg_sq is None:
             exp_avg_sq = torch.zeros_like(param, dtype=torch.float32)
         else:
-            exp_avg_sq = exp_avg_sq.detach().float()
+            exp_avg_sq = exp_avg_sq.detach().float().clone()
         step = _step_value(state.get("step")) + 1
         moment = exp_avg.mul(beta1).add(g, alpha=1.0 - beta1)
         second = exp_avg_sq.mul(beta2).addcmul(g, g, value=1.0 - beta2)

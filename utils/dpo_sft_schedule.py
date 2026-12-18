@@ -70,4 +70,4 @@ def default_output_dir(
         seed=seed,
         model_tag=model_tag,
     )
-    return f"{repo_root.rstrip('/')}/checkpoints/hsteer/{model_tag}/dpo_sft_coupling/{name}"
+    return f"{repo_root.rstrip('/')}/checkpoints/hsteer/{model_tag}/dpo_sft_coupling_v2/{name}"

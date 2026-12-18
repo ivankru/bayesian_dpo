@@ -181,12 +181,16 @@ def load_models_and_tokenizer(
     lora_target_modules: LoraTargetSpec = "all",
     resume_from: Optional[str] = None,
     share_ref_with_policy: bool = True,
+    tokenizer_from: Optional[str] = None,
 ):
     """
     Load tokenizer, policy (base + LoRA or from checkpoint), and reference.
 
     resume_from: directory with adapter_config.json or run root with best/ subdir.
-    If set, tokenizer and policy (LoRA) load from the resolved adapter.
+    If set, policy (LoRA) loads from the resolved adapter. The tokenizer loads
+    from ``tokenizer_from`` when that directory has tokenizer files, otherwise
+    from the adapter directory if those files are present, otherwise from the
+    base model.
 
     lora_target_modules: modules to wrap with LoRA (only when use_lora=True
         and resume_from is None — on resume, target_modules come from saved adapter_config.json):
@@ -219,7 +223,22 @@ def load_models_and_tokenizer(
     hub_kw = hf_pretrained_kwargs(model_name)
     if resume_from:
         adapter_dir = resolve_peft_adapter_dir(resume_from)
-        tokenizer = AutoTokenizer.from_pretrained(adapter_dir, **hub_kw)
+    else:
+        adapter_dir = None
+    tokenizer_dir = None
+    if tokenizer_from:
+        candidate = os.path.abspath(os.path.expanduser(tokenizer_from))
+        if os.path.isfile(os.path.join(candidate, "tokenizer.json")) or os.path.isfile(
+            os.path.join(candidate, "tokenizer_config.json")
+        ):
+            tokenizer_dir = candidate
+    if tokenizer_dir is None and adapter_dir is not None:
+        if os.path.isfile(os.path.join(adapter_dir, "tokenizer.json")) or os.path.isfile(
+            os.path.join(adapter_dir, "tokenizer_config.json")
+        ):
+            tokenizer_dir = adapter_dir
+    if tokenizer_dir is not None:
+        tokenizer = AutoTokenizer.from_pretrained(tokenizer_dir, **hub_kw)
     else:
         tokenizer = AutoTokenizer.from_pretrained(model_name, **hub_kw)
     if tokenizer.pad_token_id is None:
