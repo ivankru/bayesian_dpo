@@ -63,6 +63,18 @@ def load_json(path: str) -> dict:
         return json.load(handle)
 
 
+def load_fixed_splits(path: str) -> dict:
+    """Read an existing split file. Never creates or rewrites it."""
+    if not os.path.isfile(path):
+        raise FileNotFoundError(f"missing fixed split file {path}")
+    payload = load_json(path)
+    required = ("n_train", "n_val", "batch_size", "train_batches", "val_subset", "kl_prompts")
+    missing = [key for key in required if key not in payload]
+    if missing:
+        raise ValueError(f"{path} is missing {missing}")
+    return payload
+
+
 def ensure_fixed_splits(
     path: str,
     *,

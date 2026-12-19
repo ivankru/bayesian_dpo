@@ -1,11 +1,20 @@
 # -*- coding: utf-8 -*-
-"""Gradient norms and a hypothetical AdamW step that does not write state."""
+"""Gradient norms and a hypothetical AdamW step that does not write state.
+
+Training math stays in the dtype of the optimizer. Diagnostic dots, norms,
+and cosine similarities accumulate in float64, chunk by chunk, without
+building a second full copy of every gradient.
+"""
 from __future__ import annotations
 
 import math
-from typing import Iterable, List, Optional, Sequence, Tuple
+from typing import Dict, Iterable, List, Optional, Sequence, Tuple
 
 import torch
+
+DIAGNOSTIC_REDUCTION = "fp64"
+COSINE_MACHINE_EPS = 1e-10
+REDUCTION_CHUNK = 1 << 20
 
 
 def trainable_parameters(model) -> List[torch.nn.Parameter]:
@@ -43,51 +52,189 @@ def _flatten(chunks: Iterable[torch.Tensor]) -> torch.Tensor:
     return torch.cat(parts)
 
 
+def _flat_view(tensor: torch.Tensor) -> torch.Tensor:
+    """Read-only flat view. Does not write the input tensor."""
+    return tensor.detach().reshape(-1)
+
+
+def _fp64_sum_squares(flat: torch.Tensor, chunk: int = REDUCTION_CHUNK) -> float:
+    total = 0.0
+    n = int(flat.numel())
+    for start in range(0, n, int(chunk)):
+        piece = flat[start : start + int(chunk)].to(dtype=torch.float64)
+        total += float(torch.dot(piece, piece).cpu())
+    return total
+
+
+def _fp64_dot(left: torch.Tensor, right: torch.Tensor, chunk: int = REDUCTION_CHUNK) -> float:
+    if int(left.numel()) != int(right.numel()):
+        raise ValueError(f"dot length mismatch {left.numel()} != {right.numel()}")
+    total = 0.0
+    n = int(left.numel())
+    for start in range(0, n, int(chunk)):
+        aa = left[start : start + int(chunk)].to(dtype=torch.float64)
+        bb = right[start : start + int(chunk)].to(dtype=torch.float64)
+        total += float(torch.dot(aa, bb).cpu())
+    return total
+
+
 def l2_norm(flat: torch.Tensor) -> float:
     if flat.numel() == 0:
         return 0.0
-    return float(torch.linalg.vector_norm(flat.float()))
+    return math.sqrt(_fp64_sum_squares(_flat_view(flat)))
+
+
+def _pair_tensors(
+    left: Optional[torch.Tensor], right: Optional[torch.Tensor]
+) -> Tuple[Optional[torch.Tensor], Optional[torch.Tensor]]:
+    if left is None and right is None:
+        return None, None
+    if left is None:
+        right_flat = _flat_view(right)
+        return torch.zeros_like(right_flat), right_flat
+    if right is None:
+        left_flat = _flat_view(left)
+        return left_flat, torch.zeros_like(left_flat)
+    left_flat = _flat_view(left)
+    right_flat = _flat_view(right)
+    if int(left_flat.numel()) != int(right_flat.numel()):
+        raise ValueError("gradient tensors have different sizes")
+    return left_flat, right_flat
 
 
 def grad_list_norm(grads: Sequence[Optional[torch.Tensor]]) -> float:
-    """L2 norm from per-parameter squares. Does not build one flat CPU vector."""
-    total = None
+    """L2 norm from per-parameter FP64 squares. Does not build one flat vector."""
+    total = 0.0
+    seen = False
     for grad in grads:
         if grad is None:
             continue
-        piece = grad.detach().float().pow(2).sum()
-        total = piece if total is None else total + piece
-    if total is None:
+        seen = True
+        total += _fp64_sum_squares(_flat_view(grad))
+    if not seen:
         return 0.0
-    return float(torch.sqrt(total).detach().cpu())
+    return math.sqrt(total)
 
 
 def grad_list_dot(left: Sequence[Optional[torch.Tensor]], right: Sequence[Optional[torch.Tensor]]) -> float:
-    total = None
+    if len(left) != len(right):
+        raise ValueError("gradient lists have different lengths")
+    total = 0.0
     for a, b in zip(left, right):
-        if a is None or b is None:
+        aa, bb = _pair_tensors(a, b)
+        if aa is None:
             continue
-        piece = (a.detach().float() * b.detach().float()).sum()
-        total = piece if total is None else total + piece
-    if total is None:
-        return 0.0
-    return float(total.detach().cpu())
+        total += _fp64_dot(aa, bb)
+    return total
+
+
+def cosine_from_sums(dot: float, norm_a_sq: float, norm_b_sq: float) -> Dict[str, object]:
+    """Raw FP64 cosine, then a validity flag. Zero norms stay NaN."""
+    if norm_a_sq <= 0.0 or norm_b_sq <= 0.0:
+        return {
+            "cosine": float("nan"),
+            "raw_cosine": float("nan"),
+            "valid": False,
+            "reason": "zero_norm",
+            "precision": DIAGNOSTIC_REDUCTION,
+        }
+    raw = float(dot) / math.sqrt(float(norm_a_sq) * float(norm_b_sq))
+    if not math.isfinite(raw):
+        return {
+            "cosine": float("nan"),
+            "raw_cosine": raw,
+            "valid": False,
+            "reason": "nonfinite",
+            "precision": DIAGNOSTIC_REDUCTION,
+        }
+    if abs(raw) > 1.0 + COSINE_MACHINE_EPS:
+        return {
+            "cosine": float("nan"),
+            "raw_cosine": raw,
+            "valid": False,
+            "reason": "abs_raw_cosine_gt_1",
+            "precision": DIAGNOSTIC_REDUCTION,
+        }
+    clamped = max(-1.0, min(1.0, raw))
+    return {
+        "cosine": clamped,
+        "raw_cosine": raw,
+        "valid": True,
+        "reason": "",
+        "precision": DIAGNOSTIC_REDUCTION,
+    }
+
+
+def cosine_report(a: torch.Tensor, b: torch.Tensor) -> Dict[str, object]:
+    left = _flat_view(a)
+    right = _flat_view(b)
+    if int(left.numel()) != int(right.numel()):
+        raise ValueError("cosine tensors have different sizes")
+    return cosine_from_sums(
+        _fp64_dot(left, right),
+        _fp64_sum_squares(left),
+        _fp64_sum_squares(right),
+    )
+
+
+def grad_list_cosine_report(
+    left: Sequence[Optional[torch.Tensor]], right: Sequence[Optional[torch.Tensor]]
+) -> Dict[str, object]:
+    if len(left) != len(right):
+        raise ValueError("gradient lists have different lengths")
+    dot = 0.0
+    na = 0.0
+    nb = 0.0
+    for a, b in zip(left, right):
+        aa, bb = _pair_tensors(a, b)
+        if aa is None:
+            continue
+        dot += _fp64_dot(aa, bb)
+        na += _fp64_sum_squares(aa)
+        nb += _fp64_sum_squares(bb)
+    return cosine_from_sums(dot, na, nb)
 
 
 def grad_list_cosine(left: Sequence[Optional[torch.Tensor]], right: Sequence[Optional[torch.Tensor]]) -> float:
-    na = grad_list_norm(left)
-    nb = grad_list_norm(right)
-    if na == 0.0 or nb == 0.0:
-        return float("nan")
-    return grad_list_dot(left, right) / (na * nb)
+    return float(grad_list_cosine_report(left, right)["cosine"])
 
 
 def cosine(a: torch.Tensor, b: torch.Tensor) -> float:
-    na = torch.linalg.vector_norm(a.float())
-    nb = torch.linalg.vector_norm(b.float())
-    if float(na) == 0.0 or float(nb) == 0.0:
-        return float("nan")
-    return float(torch.dot(a.float(), b.float()) / (na * nb))
+    return float(cosine_report(a, b)["cosine"])
+
+
+def sign_flip_stats(a: torch.Tensor, b: torch.Tensor) -> Dict[str, float]:
+    """Active-coordinate sign flips. Double zeros are ignored."""
+    left = _flat_view(a)
+    right = _flat_view(b)
+    if int(left.numel()) != int(right.numel()):
+        raise ValueError("sign-flip tensors have different sizes")
+    total = int(left.numel())
+    if total == 0:
+        return {
+            "sign_flip_count": float("nan"),
+            "sign_flip_fraction": float("nan"),
+            "active_coordinates": 0,
+            "total_coordinates": 0,
+        }
+    active_count = 0
+    flip_count = 0
+    for start in range(0, total, REDUCTION_CHUNK):
+        aa = left[start : start + REDUCTION_CHUNK]
+        bb = right[start : start + REDUCTION_CHUNK]
+        active = (aa != 0) | (bb != 0)
+        active_count += int(active.sum().item())
+        if int(active.sum().item()) == 0:
+            continue
+        flipped = torch.sign(aa[active]) != torch.sign(bb[active])
+        flip_count += int(flipped.sum().item())
+    fraction = float("nan") if active_count == 0 else float(flip_count) / float(active_count)
+    return {
+        "sign_flip_count": float(flip_count),
+        "sign_flip_fraction": fraction,
+        "active_coordinates": int(active_count),
+        "total_coordinates": int(total),
+    }
 
 
 def sign_flip_fraction(a: torch.Tensor, b: torch.Tensor) -> float:
@@ -96,13 +243,7 @@ def sign_flip_fraction(a: torch.Tensor, b: torch.Tensor) -> float:
     A coordinate is active when at least one of the two updates is nonzero.
     Coordinates that are zero in both updates are ignored.
     """
-    if a.numel() == 0:
-        return float("nan")
-    active = (a != 0) | (b != 0)
-    if int(active.sum().item()) == 0:
-        return float("nan")
-    flipped = torch.sign(a[active]) != torch.sign(b[active])
-    return float(flipped.float().mean())
+    return float(sign_flip_stats(a, b)["sign_flip_fraction"])
 
 
 def _step_value(state_step) -> int:
@@ -149,6 +290,8 @@ def adamw_hypothetical_update(
     Returns ``(adaptive_update, full_update, clip_coef, preclip_norm)``.
     ``adaptive_update`` omits decoupled weight decay. ``full_update`` includes it.
     Moments are read, advanced in locals, and discarded.
+    The update itself stays in float32, matching the optimizer. Callers that
+    need norms or cosines reduce those float32 updates in float64.
     """
     group = optimizer.param_groups[0]
     beta1, beta2 = group["betas"]
@@ -246,3 +389,12 @@ def flat_of(grads) -> torch.Tensor:
     if not chunks:
         return torch.zeros(0)
     return torch.cat(chunks)
+
+
+def old_fp32_cosine(a: torch.Tensor, b: torch.Tensor) -> float:
+    """Previous diagnostic cosine. Kept only for the precision comparison table."""
+    na = torch.linalg.vector_norm(a.float())
+    nb = torch.linalg.vector_norm(b.float())
+    if float(na) == 0.0 or float(nb) == 0.0:
+        return float("nan")
+    return float(torch.dot(a.float(), b.float()) / (na * nb))

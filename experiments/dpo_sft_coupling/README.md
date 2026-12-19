@@ -8,6 +8,19 @@ Do not launch these runs with `universal.sh` or `universal_batch.sh`. Those file
 
 The v2 rerun writes to `checkpoints/hsteer/4b/dpo_sft_coupling_v2/`. The historical directory `dpo_sft_coupling/` and the historical `lambda0.json` value `6.7026549053672895` stay untouched.
 
+Seed 43 finished at 500 steps. Seeds 44 and 45 reuse `lambda0_v2.json` from calibration model seed 43. Pass `--calibration-model-seed 43`. Do not recompute lambda0. Diagnostic dots, norms, and cosines accumulate in FP64. Training stays BF16 with FP32 log-probabilities.
+
+Multi-seed launchers:
+
+```bash
+DRY_RUN=1 bash /home/jovyan/kruzhilov/universal_batch_dpo_sft_multiseed.sh
+# notebook wrappers:
+# kruzhilov/universal_batch_dpo_sft_seed44_wave1.sh
+# kruzhilov/universal_batch_dpo_sft_seed44_wave2.sh
+# kruzhilov/universal_batch_dpo_sft_seed45_wave1.sh
+# kruzhilov/universal_batch_dpo_sft_seed45_wave2.sh
+```
+
 ## Launcher
 
 `/home/jovyan/kruzhilov/universal_batch_dpo_sft_v2.sh`
@@ -59,6 +72,8 @@ Recorded training defaults: LoRA r=16, alpha=32, dropout 0.05, targets `q,k,v,o,
 ```bash
 python3 experiments/dpo_sft_coupling/test_dpo_sft.py
 python3 experiments/dpo_sft_coupling/test_dpo_sft_v2.py
+python3 experiments/dpo_sft_coupling/test_dpo_sft_v3.py
+python3 experiments/dpo_sft_coupling/cosine_precision_table.py
 python3 experiments/dpo_sft_coupling/disk_budget.py
 python3 dpo_sft_steer.py --help
 ```

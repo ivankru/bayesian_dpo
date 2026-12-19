@@ -1,12 +1,15 @@
 # -*- coding: utf-8 -*-
-"""Stack pilot CSV logs into summary.csv and report.md. Does not invent missing runs."""
+"""Stack pilot CSV logs into summary tables. Does not invent missing runs."""
 from __future__ import annotations
 
 import argparse
 import csv
 import json
+import math
 import os
 from glob import glob
+
+import numpy as np
 
 
 VAL_KEYS = (
@@ -58,142 +61,283 @@ def _status(run_dir: str) -> str:
     return "incomplete"
 
 
+def _is_smoke(run_id: str, config: dict) -> bool:
+    name = run_id.lower()
+    if "smoke" in name:
+        return True
+    try:
+        return int(config.get("max_steps", 500)) < 500
+    except (TypeError, ValueError):
+        return False
+
+
+def _num(row, key):
+    try:
+        value = float(row.get(key, ""))
+    except (TypeError, ValueError):
+        return None
+    if not math.isfinite(value):
+        return None
+    return value
+
+
 def collect(root: str) -> list:
     rows = []
     for config_path in sorted(glob(os.path.join(root, "*", "config.json"))):
         run_dir = os.path.dirname(config_path)
+        run_id = os.path.basename(run_dir)
         with open(config_path, encoding="utf-8") as handle:
             config = json.load(handle)
+        smoke = _is_smoke(run_id, config)
         val_rows = _read(os.path.join(run_dir, "val_metrics.csv"))
         grad_rows = {
-            row.get("global_step"): row for row in _read(os.path.join(run_dir, "grad_diag.csv"))
+            str(row.get("global_step")): row for row in _read(os.path.join(run_dir, "grad_diag.csv"))
         }
+        adam_rows = _read(os.path.join(run_dir, "adam_direction.csv"))
         status = _status(run_dir)
+        seed = config.get("training_seed", config.get("seed", ""))
+        diagnostics_version = config.get("diagnostics_version", "fp32_legacy")
+        cosine_usable = diagnostics_version != "fp32_legacy" and "diagnostics_version" in config
         if not val_rows:
             rows.append(
                 {
-                    "run_id": os.path.basename(run_dir),
-                    "seed": config.get("seed", ""),
+                    "run_id": run_id,
+                    "seed": seed,
+                    "training_seed": seed,
                     "beta": config.get("beta", ""),
                     "beta0": config.get("beta0", ""),
-                    "lambda0": config.get("sft_weight", ""),
+                    "lambda0": config.get("lambda0", config.get("sft_weight", "")),
                     "loss_mode": config.get("loss_mode", ""),
                     "logprob_precision": config.get("logprob_precision", ""),
                     "global_step": "",
                     "split": "",
                     "run_status": status,
+                    "smoke": int(smoke),
+                    "diagnostics_version": diagnostics_version,
+                    "cosine_usable": int(cosine_usable),
                 }
             )
             continue
         for val in val_rows:
-            step = val.get("global_step", "")
+            step = str(val.get("global_step", ""))
             grad = grad_rows.get(step, {})
             row = {
-                "run_id": os.path.basename(run_dir),
-                "seed": config.get("seed", ""),
+                "run_id": run_id,
+                "seed": seed,
+                "training_seed": seed,
                 "beta": config.get("beta", ""),
                 "beta0": config.get("beta0", ""),
-                "lambda0": config.get("sft_weight", ""),
+                "lambda0": config.get("lambda0", config.get("sft_weight", "")),
                 "loss_mode": config.get("loss_mode", ""),
                 "logprob_precision": config.get("logprob_precision", ""),
                 "global_step": step,
                 "split": val.get("split", ""),
                 "run_status": status,
+                "smoke": int(smoke),
+                "diagnostics_version": diagnostics_version,
+                "cosine_usable": int(cosine_usable),
                 "R": grad.get("R", ""),
                 "g_dpo": grad.get("g_dpo", ""),
                 "g_sft": grad.get("g_sft", ""),
             }
             for key in VAL_KEYS:
                 row[key] = val.get(key, "")
+            # Old seed-43 cosine values stay in the raw CSV, but they are not
+            # copied into the scientific summary.
+            if cosine_usable:
+                med = [
+                    item for item in adam_rows
+                    if str(item.get("global_step")) == step
+                    and item.get("batch") == "median"
+                    and str(item.get("loss_mode")) == str(config.get("loss_mode"))
+                    and str(item.get("beta")) == str(config.get("beta"))
+                ]
+                if med:
+                    row["cos_adaptive_to_beta0"] = med[0].get("cos_adaptive_to_beta0", "")
+                    row["cosine_valid"] = med[0].get("cosine_valid", "")
+                    row["sign_flip_fraction"] = med[0].get("sign_flip_fraction", med[0].get("sign_flip_adaptive", ""))
+            else:
+                flips = [
+                    item for item in adam_rows
+                    if str(item.get("global_step")) == step
+                    and item.get("batch") == "median"
+                    and str(item.get("loss_mode")) == str(config.get("loss_mode"))
+                    and str(item.get("beta")) == str(config.get("beta"))
+                ]
+                row["cos_adaptive_to_beta0"] = ""
+                row["cosine_valid"] = "0"
+                row["sign_flip_fraction"] = flips[0].get("sign_flip_adaptive", "") if flips else ""
             rows.append(row)
     return rows
 
 
-def _num(row, key):
-    try:
-        return float(row.get(key, ""))
-    except (TypeError, ValueError):
+def scientific_rows(rows: list) -> list:
+    return [row for row in rows if int(row.get("smoke") or 0) == 0]
+
+
+def shared_step(rows: list, *, split: str, seeds=None) -> int | None:
+    grouped = {}
+    for row in scientific_rows(rows):
+        if row.get("split") != split:
+            continue
+        if seeds is not None and str(row.get("training_seed")) not in {str(s) for s in seeds}:
+            continue
+        key = (str(row.get("training_seed")), str(row.get("loss_mode")), str(row.get("beta")))
+        try:
+            step = int(float(row.get("global_step")))
+        except (TypeError, ValueError):
+            continue
+        grouped.setdefault(key, set()).add(step)
+    if not grouped:
         return None
+    common = None
+    for steps in grouped.values():
+        common = set(steps) if common is None else (common & steps)
+    if not common:
+        return None
+    return max(common)
+
+
+def _sample_std(values):
+    arr = np.asarray(values, dtype=np.float64)
+    if arr.size < 2:
+        return float("nan")
+    return float(np.std(arr, ddof=1))
+
+
+def aggregate_seeds(rows: list, *, split: str, step: int) -> list:
+    out = []
+    keys = sorted({
+        (str(row.get("loss_mode")), str(row.get("beta")))
+        for row in scientific_rows(rows)
+        if row.get("split") == split and str(row.get("global_step")) == str(step)
+    })
+    metrics = ("R", "pair_nll_beta1_exact", "chosen_nll_per_token", "pair_accuracy", "kl_per_token", "sign_flip_fraction")
+    for mode, beta in keys:
+        selected = [
+            row for row in scientific_rows(rows)
+            if row.get("split") == split
+            and str(row.get("global_step")) == str(step)
+            and str(row.get("loss_mode")) == mode
+            and str(row.get("beta")) == beta
+        ]
+        record = {
+            "loss_mode": mode,
+            "beta": beta,
+            "split": split,
+            "global_step": step,
+            "n_seeds": len({str(row.get("training_seed")) for row in selected}),
+        }
+        for metric in metrics:
+            values = []
+            seeds = []
+            for row in selected:
+                value = _num(row, metric)
+                if value is None:
+                    continue
+                values.append(value)
+                seeds.append(row.get("training_seed"))
+            record[f"{metric}_seeds"] = ",".join(str(s) for s in seeds)
+            record[f"{metric}_values"] = ",".join(f"{v:.8g}" for v in values)
+            record[f"{metric}_mean"] = float(np.mean(values)) if values else float("nan")
+            record[f"{metric}_std"] = _sample_std(values)
+            record[f"{metric}_n"] = len(values)
+        out.append(record)
+    return out
+
+
+def ratio_table(rows: list, *, split: str, step: int) -> list:
+    out = []
+    for mode in ("standard_sft", "normalized_sft", "corrected_sft"):
+        per_seed = []
+        left_vals = []
+        right_vals = []
+        seeds = sorted({
+            str(row.get("training_seed"))
+            for row in scientific_rows(rows)
+            if row.get("loss_mode") == mode and row.get("split") == split
+        })
+        for seed in seeds:
+            left = [
+                row for row in scientific_rows(rows)
+                if str(row.get("training_seed")) == seed
+                and row.get("loss_mode") == mode
+                and str(row.get("beta")) == "0.5"
+                and row.get("split") == split
+                and str(row.get("global_step")) == str(step)
+            ]
+            right = [
+                row for row in scientific_rows(rows)
+                if str(row.get("training_seed")) == seed
+                and row.get("loss_mode") == mode
+                and str(row.get("beta")) == "0.01"
+                and row.get("split") == split
+                and str(row.get("global_step")) == str(step)
+            ]
+            if not left or not right:
+                continue
+            r_hi, r_lo = _num(left[0], "R"), _num(right[0], "R")
+            if r_hi is None or r_lo in (None, 0):
+                continue
+            ratio = r_hi / r_lo
+            per_seed.append((seed, ratio))
+            left_vals.append(r_hi)
+            right_vals.append(r_lo)
+        ratios = [item[1] for item in per_seed]
+        positive = [value for value in ratios if value > 0]
+        mean_left = float(np.mean(left_vals)) if left_vals else float("nan")
+        mean_right = float(np.mean(right_vals)) if right_vals else float("nan")
+        out.append(
+            {
+                "loss_mode": mode,
+                "split": split,
+                "global_step": step,
+                "n_seeds": len(per_seed),
+                "R_ratio_by_seed": ",".join(f"{seed}:{ratio:.8g}" for seed, ratio in per_seed),
+                "R_ratio_of_seed_ratios_mean": float(np.mean(ratios)) if ratios else float("nan"),
+                "R_ratio_of_means": (mean_left / mean_right) if right_vals and mean_right != 0 else float("nan"),
+                "R_ratio_log10_by_seed": ",".join(
+                    f"{seed}:{math.log10(ratio):.8g}" for seed, ratio in per_seed if ratio > 0
+                ),
+                "R_ratio_geometric_mean": float(np.exp(np.mean(np.log(positive)))) if positive else float("nan"),
+            }
+        )
+    return out
 
 
 def write_report(rows: list, path: str) -> None:
     lines = ["# DPO+SFT coupling report", "", "Numbers below are computed from the collected CSV rows.", ""]
-    by_run = {}
-    for row in rows:
-        by_run.setdefault(row["run_id"], []).append(row)
+    sci = scientific_rows(rows)
     lines.append("## Runs")
-    for run_id, run_rows in by_run.items():
-        status = run_rows[0].get("run_status", "")
-        lines.append(f"- {run_id}: {status}")
-    lines.append("")
-    lines.append("## Gradient-ratio change")
-    # Compare R at the latest shared diagnostic steps for beta 0.5 and 0.01, same mode and split-independent grad rows.
-    modes = sorted({row.get("loss_mode") for row in rows if row.get("loss_mode")})
-    for mode in modes:
-        def latest_r(beta):
-            cand = [
-                row for row in rows
-                if row.get("loss_mode") == mode and str(row.get("beta")) == str(beta) and row.get("R") not in ("", None)
-            ]
-            if not cand:
-                return None
-            cand.sort(key=lambda row: float(row.get("global_step") or 0))
-            return _num(cand[-1], "R"), cand[-1].get("global_step")
-        left = latest_r(0.5)
-        right = latest_r(0.01)
-        if left and right and right[0] not in (None, 0):
-            lines.append(
-                f"- {mode}: R(beta=0.5)/R(beta=0.01) = {left[0] / right[0]:.6g} "
-                f"at steps {left[1]} and {right[1]}"
-            )
-    lines.append("")
-    lines.append("## Validation change from initialization")
-    for run_id, run_rows in by_run.items():
-        subset = [row for row in run_rows if row.get("split") == "subset512"]
-        if not subset:
+    seen = set()
+    for row in rows:
+        if row["run_id"] in seen:
             continue
-        subset.sort(key=lambda row: float(row.get("global_step") or 0))
-        first, last = subset[0], subset[-1]
-        bits = []
-        for key in ("chosen_nll_per_token", "rejected_nll_per_token", "margin_mean", "kl_per_token"):
-            a, b = _num(first, key), _num(last, key)
-            if a is None or b is None:
-                continue
-            bits.append(f"{key} {b - a:+.6g}")
-        if bits:
-            lines.append(f"- {run_id} step {first.get('global_step')} -> {last.get('global_step')}: " + ", ".join(bits))
+        seen.add(row["run_id"])
+        flag = " smoke" if int(row.get("smoke") or 0) else ""
+        cosine_note = ""
+        if row.get("diagnostics_version") == "fp32_legacy":
+            cosine_note = "; old FP32 cosine diagnostics excluded"
+        lines.append(f"- {row['run_id']}: {row.get('run_status', '')}{flag}{cosine_note}")
     lines.append("")
-    lines.append("## Method comparisons on shared steps")
-    def last_metric(mode, beta, key, split="subset512"):
-        cand = [
-            row for row in rows
-            if row.get("loss_mode") == mode
-            and str(row.get("beta")) == str(beta)
-            and row.get("split") == split
-            and row.get(key) not in ("", None)
-        ]
-        if not cand:
-            return None
-        cand.sort(key=lambda row: float(row.get("global_step") or 0))
-        return cand[-1]
-
-    for beta in (0.01, 0.5):
-        left = last_metric("normalized_sft", beta, "pair_nll_beta1_exact")
-        right = last_metric("corrected_sft", beta, "pair_nll_beta1_exact")
-        if left and right and left.get("global_step") == right.get("global_step"):
-            delta = _num(left, "pair_nll_beta1_exact") - _num(right, "pair_nll_beta1_exact")
+    for split in ("subset512", "full"):
+        step = shared_step(sci, split=split)
+        lines.append(f"## Shared step for split {split}: {step}")
+        if step is None:
+            lines.append("- no shared step")
+            lines.append("")
+            continue
+        for item in ratio_table(sci, split=split, step=step):
             lines.append(
-                f"- normalized_sft vs corrected_sft beta={beta} step {left.get('global_step')}: "
-                f"exact pair NLL difference {delta:.6g}"
+                f"- {item['loss_mode']}: per-seed R ratios {item['R_ratio_by_seed']}; "
+                f"ratio of means {item['R_ratio_of_means']}; "
+                f"geometric mean {item['R_ratio_geometric_mean']}"
             )
-    standard = last_metric("standard_sft", 0.01, "chosen_nll_per_token")
-    pure = last_metric("pure_sft", 0.1, "chosen_nll_per_token")
-    if standard and pure:
-        lines.append(
-            f"- standard_sft beta=0.01 chosen NLL {standard.get('chosen_nll_per_token')} "
-            f"at step {standard.get('global_step')}; pure_sft chosen NLL "
-            f"{pure.get('chosen_nll_per_token')} at step {pure.get('global_step')}"
-        )
+        lines.append("")
+    lines.append("Validation examples are not independent training repeats.")
+    lines.append("Seed variability is reported separately from within-split example variability.")
+    lines.append("Old seed-43 cosine values above 1 are left unchanged and excluded from cosine statistics.")
+    lines.append("Exact reconstruction of those old cosines is impossible without the original gradients.")
     lines.append("")
     with open(path, "w", encoding="utf-8") as handle:
         handle.write("\n".join(lines) + "\n")
@@ -207,10 +351,12 @@ def main(argv=None) -> None:
     )
     parser.add_argument("--output", default=None)
     parser.add_argument("--report", default=None)
+    parser.add_argument("--aggregate", default=None)
     args = parser.parse_args(argv)
     rows = collect(args.root)
     out = args.output or os.path.join(os.path.dirname(__file__), "summary.csv")
     report = args.report or os.path.join(os.path.dirname(__file__), "report.md")
+    aggregate_path = args.aggregate or os.path.join(os.path.dirname(__file__), "seed_aggregate.csv")
     if not rows:
         print(f"no run configs under {args.root}")
         return
@@ -224,6 +370,28 @@ def main(argv=None) -> None:
         writer.writeheader()
         writer.writerows(rows)
     write_report(rows, report)
+    sci = scientific_rows(rows)
+    agg_rows = []
+    for split in ("subset512", "full"):
+        step = shared_step(sci, split=split)
+        if step is None:
+            continue
+        agg_rows.extend(aggregate_seeds(sci, split=split, step=step))
+        for item in ratio_table(sci, split=split, step=step):
+            item = dict(item)
+            item["record_type"] = "R_ratio"
+            agg_rows.append(item)
+    if agg_rows:
+        agg_fields = []
+        for row in agg_rows:
+            for key in row:
+                if key not in agg_fields:
+                    agg_fields.append(key)
+        with open(aggregate_path, "w", encoding="utf-8", newline="") as handle:
+            writer = csv.DictWriter(handle, fieldnames=agg_fields)
+            writer.writeheader()
+            writer.writerows(agg_rows)
+        print(f"wrote {aggregate_path}")
     print(f"wrote {len(rows)} rows to {out}")
     print(f"wrote {report}")
 

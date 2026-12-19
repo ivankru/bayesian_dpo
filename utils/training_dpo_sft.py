@@ -3,9 +3,11 @@
 from __future__ import annotations
 
 import csv
+import hashlib
 import json
 import os
 import random
+import subprocess
 import time
 from contextlib import contextmanager
 from typing import Dict, List, Optional, Sequence
@@ -25,15 +27,18 @@ from utils.dpo_sft_checkpoint import (
     save_adapter_snapshot,
 )
 from utils.dpo_sft_grads import (
+    COSINE_MACHINE_EPS,
+    DIAGNOSTIC_REDUCTION,
     adamw_hypothetical_update,
     combine_grads,
-    cosine,
+    cosine_report,
     enable_dropout_free_checkpointing,
     grad_list_cosine,
+    grad_list_cosine_report,
     grad_list_norm,
     l2_norm,
     restore_dropout,
-    sign_flip_fraction,
+    sign_flip_stats,
     trainable_parameters,
 )
 from utils.dpo_sft_schedule import linear_decay_factor
@@ -54,6 +59,10 @@ from utils.metrics.val_kl_mc import KL_ESTIMATOR_VERSION
 ADAM_BETAS = (0.01, 0.1, 0.5)
 ADAM_MODES = ("standard_sft", "normalized_sft", "corrected_sft", "pure_dpo")
 REPO_ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
+METRICS_VERSION = "dpo_sft_v3"
+DIAGNOSTICS_VERSION = "fp64_cosine_v1"
+EXAMPLE_SUBSET_STEPS = (0, 100, 200, 300, 400, 500)
+EXAMPLE_FULL_STEPS = (0, 500)
 
 
 def _fixed_split_path() -> str:
@@ -193,6 +202,79 @@ RESUME_KEYS = (
     "metrics_version",
     "kl_estimator_version",
 )
+
+
+def _sha256_bytes(data: bytes) -> str:
+    return hashlib.sha256(data).hexdigest()
+
+
+def _sha256_json(payload) -> str:
+    blob = json.dumps(payload, separators=(",", ":"), sort_keys=True).encode("utf-8")
+    return _sha256_bytes(blob)
+
+
+def _file_sha256(path: str) -> str:
+    digest = hashlib.sha256()
+    with open(path, "rb") as handle:
+        for chunk in iter(lambda: handle.read(1 << 20), b""):
+            digest.update(chunk)
+    return digest.hexdigest()
+
+
+def _git_commit() -> str:
+    try:
+        return subprocess.check_output(
+            ["git", "rev-parse", "HEAD"], cwd=REPO_ROOT, text=True
+        ).strip()
+    except Exception:
+        return ""
+
+
+def check_calibration_transfer(lam_payload: dict, args, *, precision: str, lora: dict, model_name: str) -> dict:
+    """Allow one saved calibration to train several seeds when the transfer is explicit."""
+    training_seed = int(args.seed)
+    calib_seed = lam_payload.get("model_seed")
+    requested = getattr(args, "calibration_model_seed", None)
+    if float(lam_payload.get("lambda0", float("nan"))) != float(args.sft_weight):
+        raise RuntimeError(
+            f"sft-weight {args.sft_weight} does not match lambda0={lam_payload.get('lambda0')}"
+        )
+    if lam_payload.get("logprob_precision") not in (None, precision):
+        raise RuntimeError(
+            f"calibration precision {lam_payload.get('logprob_precision')} != training precision {precision}"
+        )
+    if "beta0" in lam_payload and float(lam_payload["beta0"]) != float(args.beta0):
+        raise RuntimeError(f"calibration beta0 {lam_payload['beta0']} != training beta0 {args.beta0}")
+    if "batch_size" in lam_payload and int(lam_payload["batch_size"]) != int(args.batch_size):
+        raise RuntimeError(
+            f"calibration batch_size {lam_payload['batch_size']} != training batch_size {args.batch_size}"
+        )
+    if lam_payload.get("model") not in (None, model_name):
+        raise RuntimeError(f"calibration model {lam_payload.get('model')} != training model {model_name}")
+    saved_lora = lam_payload.get("lora") or {}
+    for key in ("r", "alpha", "dropout"):
+        if key in saved_lora and key in lora and float(saved_lora[key]) != float(lora[key]):
+            raise RuntimeError(f"calibration LoRA {key}={saved_lora[key]} != training {lora[key]}")
+    if calib_seed is None:
+        raise RuntimeError("calibration file has no model_seed")
+    calib_seed = int(calib_seed)
+    if requested is not None and int(requested) != calib_seed:
+        raise RuntimeError(
+            f"--calibration-model-seed {requested} != calibration file model_seed {calib_seed}"
+        )
+    transferred = training_seed != calib_seed
+    if transferred and requested is None:
+        raise RuntimeError(
+            f"training seed {training_seed} != calibration model_seed {calib_seed}; "
+            "pass --calibration-model-seed to reuse the saved calibration"
+        )
+    if requested is not None and int(requested) != calib_seed:
+        raise RuntimeError("calibration-model-seed does not match the calibration file")
+    return {
+        "training_seed": training_seed,
+        "calibration_model_seed": calib_seed,
+        "calibration_transferred": bool(transferred),
+    }
 
 
 def resume_config_mismatches(previous: dict, current: dict) -> list:
@@ -339,7 +421,7 @@ def train_dpo_sft(args) -> None:
         "precision": "bf16",
         "logprob_precision": precision,
         "kl_estimator_version": KL_ESTIMATOR_VERSION,
-        "metrics_version": "dpo_sft_v2",
+        "metrics_version": METRICS_VERSION,
         "optimizer": "AdamW",
         "adam_betas": [0.9, 0.999],
         "adam_eps": float(args.adam_eps),
@@ -355,6 +437,17 @@ def train_dpo_sft(args) -> None:
         "calibration_seed": splits["calibration_seed"],
         "val_split_seed": splits["val_split_seed"],
         "log2": LOG2,
+        "training_seed": int(args.seed),
+        "calibration_data_seed": int(splits["calibration_seed"]),
+        "validation_split_seed": int(splits["val_split_seed"]),
+        "diagnostics_version": DIAGNOSTICS_VERSION,
+        "diagnostic_reduction": DIAGNOSTIC_REDUCTION,
+        "git_commit": _git_commit(),
+        "train_order_sha256": _sha256_json(order),
+        "val_subset_sha256": _sha256_json(splits["val_subset"]),
+        "calibration_batches_sha256": _sha256_json(splits["train_batches"]),
+        "kl_prompts_sha256": _sha256_json(splits["kl_prompts"]),
+        "model_revision": getattr(getattr(policy, "config", None), "_commit_hash", None),
     }
     config_path = os.path.join(output_dir, "config.json")
     if resuming and os.path.isfile(config_path):
@@ -366,21 +459,38 @@ def train_dpo_sft(args) -> None:
                 "resume config mismatch; refusing to overwrite results:\n" + "\n".join(mismatches)
             )
     lam_path = getattr(args, "lambda0_json", None)
+    transfer = {
+        "training_seed": int(args.seed),
+        "calibration_model_seed": int(args.seed),
+        "calibration_transferred": False,
+    }
     if lam_path:
         with open(lam_path, encoding="utf-8") as handle:
             lam_payload = json.load(handle)
-        if float(lam_payload.get("lambda0", float("nan"))) != float(args.sft_weight):
+        transfer = check_calibration_transfer(
+            lam_payload, args, precision=precision, lora=lora, model_name=model_name
+        )
+        saved_revision = lam_payload.get("model_revision")
+        current_revision = config.get("model_revision")
+        if saved_revision and current_revision and saved_revision != current_revision:
             raise RuntimeError(
-                f"sft-weight {args.sft_weight} does not match {lam_path} lambda0={lam_payload.get('lambda0')}"
+                f"calibration model_revision {saved_revision} != training revision {current_revision}"
             )
-        if lam_payload.get("logprob_precision") not in (None, precision):
-            raise RuntimeError(
-                f"{lam_path} precision {lam_payload.get('logprob_precision')} != training precision {precision}"
-            )
-        if "model_seed" in lam_payload and int(lam_payload["model_seed"]) != int(args.seed):
-            raise RuntimeError(
-                f"{lam_path} model_seed {lam_payload['model_seed']} != training seed {args.seed}"
-            )
+        if lam_payload.get("fixed_index_sha256"):
+            index_blob = json.dumps(splits["train_batches"], separators=(",", ":")).encode("utf-8")
+            if hashlib.sha256(index_blob).hexdigest() != lam_payload["fixed_index_sha256"]:
+                raise RuntimeError("calibration fixed indices do not match the current split file")
+        if "calibration_seed" in lam_payload and int(lam_payload["calibration_seed"]) != int(splits["calibration_seed"]):
+            raise RuntimeError("calibration_data_seed does not match the fixed split")
+        config.update(transfer)
+        config["lambda0"] = float(lam_payload["lambda0"])
+        config["lambda0_source"] = os.path.abspath(lam_path)
+        config["lambda0_file_hash"] = _file_sha256(lam_path)
+    else:
+        config.update(transfer)
+        config["lambda0"] = float(args.sft_weight)
+        config["lambda0_source"] = ""
+        config["lambda0_file_hash"] = ""
     save_json(config_path, config)
     log("config " + json.dumps(config, sort_keys=True))
     log(
@@ -448,6 +558,14 @@ def train_dpo_sft(args) -> None:
             "update_norm_adaptive",
             "update_norm_full",
             "clip_coef",
+            "cosine_precision",
+            "cosine_valid",
+            "self_cosine_error",
+            "active_coordinates",
+            "total_coordinates",
+            "sign_flip_count",
+            "sign_flip_fraction",
+            "cosine_invalid_reason",
         ],
     )
     val_csv = _Csv(
@@ -623,6 +741,44 @@ def train_dpo_sft(args) -> None:
                 ref_adaptive, ref_full = updates[beta0]
                 for beta in betas:
                     adaptive, full = updates[beta]
+                    adaptive_cos = cosine_report(adaptive, ref_adaptive)
+                    full_cos = cosine_report(full, ref_full)
+                    grad_cos = grad_list_cosine_report(by_beta_total[beta], by_beta_total[beta0])
+                    flips = sign_flip_stats(adaptive, ref_adaptive)
+                    valid = bool(adaptive_cos["valid"] and full_cos["valid"] and grad_cos["valid"])
+                    reasons = [
+                        item["reason"]
+                        for item in (adaptive_cos, full_cos, grad_cos)
+                        if item["reason"]
+                    ]
+                    self_error = ""
+                    if abs(float(beta) - float(beta0)) < 1e-12:
+                        errors = []
+                        for item in (adaptive_cos, full_cos, grad_cos):
+                            if item["valid"]:
+                                errors.append(abs(float(item["cosine"]) - 1.0))
+                            else:
+                                errors.append(float("inf"))
+                        self_error = max(errors) if errors else float("nan")
+                        if (
+                            (not valid)
+                            or self_error >= COSINE_MACHINE_EPS
+                            or float(flips["sign_flip_count"]) != 0.0
+                        ):
+                            valid = False
+                            reasons.append("self_cosine_check_failed")
+                            log(
+                                f"[step {step}] diagnostic cosine warning mode={mode} "
+                                f"batch={batch_index} beta={beta}: self-cosine check failed "
+                                f"adaptive={adaptive_cos['raw_cosine']} full={full_cos['raw_cosine']} "
+                                f"grad={grad_cos['raw_cosine']} flips={flips['sign_flip_count']}"
+                            )
+                    elif not valid:
+                        log(
+                            f"[step {step}] diagnostic cosine warning mode={mode} "
+                            f"batch={batch_index} beta={beta}: {','.join(reasons)} "
+                            f"raw_adaptive={adaptive_cos['raw_cosine']}"
+                        )
                     row = {
                         "global_step": step,
                         "beta": beta,
@@ -631,13 +787,21 @@ def train_dpo_sft(args) -> None:
                         "batch": batch_index,
                         "actual_lr": actual_lr,
                         "diagnostic_lr": diagnostic_lr,
-                        "cos_adaptive_to_beta0": cosine(adaptive, ref_adaptive),
-                        "cos_full_update_to_beta0": cosine(full, ref_full),
-                        "cos_grad_to_beta0": grad_list_cosine(by_beta_total[beta], by_beta_total[beta0]),
-                        "sign_flip_adaptive": sign_flip_fraction(adaptive, ref_adaptive),
+                        "cos_adaptive_to_beta0": adaptive_cos["cosine"] if adaptive_cos["valid"] else float("nan"),
+                        "cos_full_update_to_beta0": full_cos["cosine"] if full_cos["valid"] else float("nan"),
+                        "cos_grad_to_beta0": grad_cos["cosine"] if grad_cos["valid"] else float("nan"),
+                        "sign_flip_adaptive": flips["sign_flip_fraction"],
                         "update_norm_adaptive": l2_norm(adaptive),
                         "update_norm_full": l2_norm(full),
                         "clip_coef": clips[beta],
+                        "cosine_precision": DIAGNOSTIC_REDUCTION,
+                        "cosine_valid": int(valid),
+                        "self_cosine_error": self_error,
+                        "active_coordinates": flips["active_coordinates"],
+                        "total_coordinates": flips["total_coordinates"],
+                        "sign_flip_count": flips["sign_flip_count"],
+                        "sign_flip_fraction": flips["sign_flip_fraction"],
+                        "cosine_invalid_reason": ",".join(reasons),
                     }
                     adam_csv.write(row)
                     per_batch.append(row)
@@ -653,8 +817,16 @@ def train_dpo_sft(args) -> None:
                     "update_norm_adaptive",
                     "update_norm_full",
                     "clip_coef",
+                    "self_cosine_error",
+                    "active_coordinates",
+                    "total_coordinates",
+                    "sign_flip_count",
+                    "sign_flip_fraction",
                 ):
-                    median_row[key] = float(np.nanmedian([row[key] for row in rows]))
+                    median_row[key] = float(np.nanmedian([float(row[key]) for row in rows]))
+                median_row["cosine_valid"] = int(all(int(row["cosine_valid"]) == 1 for row in rows))
+                median_row["cosine_precision"] = DIAGNOSTIC_REDUCTION
+                median_row["cosine_invalid_reason"] = ""
                 adam_csv.write(median_row)
         log(
             f"[step {step}] adam_direction betas={betas} modes={list(ADAM_MODES)} "
@@ -720,17 +892,45 @@ def train_dpo_sft(args) -> None:
             legacy_vals.append(legacy)
             exact_vals.append(exact)
             if save_examples:
+                chosen_len = clen.detach().float().cpu()
+                rejected_len = rlen.detach().float().cpu()
                 for j, index in enumerate(chunk):
+                    c_len = float(chosen_len[j])
+                    r_len = float(rejected_len[j])
+                    c_ok = c_len > 0
+                    r_ok = r_len > 0
+                    c_lp = float(chosen[j].detach().float())
+                    r_lp = float(rejected[j].detach().float())
+                    rc_lp = float(ref_c[j].detach().float())
+                    rr_lp = float(ref_r[j].detach().float())
+                    c_nll = (-c_lp / c_len) if c_ok else float("nan")
+                    r_nll = (-r_lp / r_len) if r_ok else float("nan")
+                    rc_nll = (-rc_lp / c_len) if c_ok else float("nan")
+                    rr_nll = (-rr_lp / r_len) if r_ok else float("nan")
                     example_rows.append(
                         {
                             "index": int(index),
-                            "chosen_logps": float(chosen[j].detach().float()),
-                            "rejected_logps": float(rejected[j].detach().float()),
-                            "ref_chosen_logps": float(ref_c[j].detach().float()),
-                            "ref_rejected_logps": float(ref_r[j].detach().float()),
+                            "chosen_logps": c_lp,
+                            "rejected_logps": r_lp,
+                            "ref_chosen_logps": rc_lp,
+                            "ref_rejected_logps": rr_lp,
                             "pair_nll_beta1_legacy": float(legacy[j]),
                             "pair_nll_beta1_exact": float(exact[j]),
                             "margin": float(delta[j]),
+                            "chosen_length": c_len,
+                            "rejected_length": r_len,
+                            "chosen_length_valid": int(c_ok),
+                            "rejected_length_valid": int(r_ok),
+                            "chosen_nll_per_token": c_nll,
+                            "rejected_nll_per_token": r_nll,
+                            "ref_chosen_nll_per_token": rc_nll,
+                            "ref_rejected_nll_per_token": rr_nll,
+                            "chosen_logps_change_vs_ref": c_lp - rc_lp,
+                            "rejected_logps_change_vs_ref": r_lp - rr_lp,
+                            "chosen_nll_change_vs_ref": (c_nll - rc_nll) if c_ok else float("nan"),
+                            "rejected_nll_change_vs_ref": (r_nll - rr_nll) if r_ok else float("nan"),
+                            "pair_correct": int(c_lp > r_lp),
+                            "reference_adjusted_correct": int(float(delta[j]) > 0),
                         }
                     )
             n += b
@@ -834,7 +1034,13 @@ def train_dpo_sft(args) -> None:
                 subsets.append(("full", everything))
             kl = maybe_kl(step) if full else maybe_kl(-1)
             for name, indices in subsets:
-                metrics = eval_indices(indices, save_examples=full)
+                save_examples = (
+                    (name == "full" and step in EXAMPLE_FULL_STEPS)
+                    or (name == "subset512" and step in EXAMPLE_SUBSET_STEPS)
+                )
+                if cap > 0:
+                    save_examples = False
+                metrics = eval_indices(indices, save_examples=save_examples)
                 examples = metrics.pop("_examples", None)
                 row = {"global_step": step, "split": name}
                 row.update(metrics)

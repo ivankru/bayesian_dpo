@@ -44,6 +44,12 @@ def parse_args(argv=None):
     parser.add_argument("--checkpoint-keep-last", type=int, default=1)
     parser.add_argument("--logprob-precision", choices=("fp32", "legacy"), default="fp32")
     parser.add_argument("--lambda0-json", default=None)
+    parser.add_argument(
+        "--calibration-model-seed",
+        type=int,
+        default=None,
+        help="Model seed of the saved lambda0 calibration. Required when it differs from --seed.",
+    )
     parser.add_argument("--allow-cpu", action="store_true")
     parser.add_argument(
         "--max-val-pairs",
