@@ -17,6 +17,7 @@ import torch.nn as nn
 
 sys.path.insert(0, os.path.abspath(os.path.join(os.path.dirname(__file__), "..", "..")))
 
+from utils.dpo_sft_checkpoint import REQUIRED_LATEST, latest_is_readable  # noqa: E402
 from utils.dpo_sft_grads import (  # noqa: E402
     cosine,
     cosine_report,
@@ -264,6 +265,19 @@ class AggregationAndKl(unittest.TestCase):
                 self.assertEqual(handle.read(), before)
             loaded = load_fixed_splits(path)
             self.assertEqual(loaded["n_train"], 36299)
+
+
+class CheckpointWithoutOptimizer(unittest.TestCase):
+    def test_latest_is_readable_without_optimizer(self):
+        self.assertNotIn("optimizer.pt", REQUIRED_LATEST)
+        with tempfile.TemporaryDirectory() as tmp:
+            with open(os.path.join(tmp, "adapter_model.safetensors"), "wb") as handle:
+                handle.write(b"adapter")
+            with open(os.path.join(tmp, "adapter_config.json"), "w", encoding="utf-8") as handle:
+                handle.write("{}")
+            torch.save({"global_step": 50}, os.path.join(tmp, "trainer_state.pt"))
+            self.assertTrue(latest_is_readable(tmp))
+            self.assertFalse(os.path.isfile(os.path.join(tmp, "optimizer.pt")))
 
 
 class LaunchDryRun(unittest.TestCase):

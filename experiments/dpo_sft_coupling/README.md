@@ -48,11 +48,11 @@ Recorded training defaults: LoRA r=16, alpha=32, dropout 0.05, targets `q,k,v,o,
 
 ## Checkpoints
 
-- `latest/` is the only resumable checkpoint: adapter, `optimizer.pt`, `trainer_state.pt`.
+- `latest/` stores the adapter and `trainer_state.pt`. It does not store `optimizer.pt`.
 - `latest/` is rewritten every 50 steps and at the end.
-- Adapter snapshots without optimizer state go to `adapters/step_000200`, `step_000300`, and `step_000500`.
+- Adapter snapshots go to `adapters/step_000200`, `step_000300`, and `step_000500`.
 - The tokenizer is written once in the run root.
-- Resume loads LoRA weights from `latest/` and the tokenizer from the run root.
+- A finished or interrupted run cannot resume AdamW from `latest/`, because optimizer state is not saved.
 
 ## Points
 

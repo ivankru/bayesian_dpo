@@ -240,8 +240,13 @@ launch_point() {
   local extra=( $line )
   cmd+=("${extra[@]}")
   if [[ -f "$out_dir/latest/trainer_state.pt" ]]; then
-    cmd+=(--resume "$out_dir")
-    echo "resume $out_dir"
+    if [[ -f "$out_dir/latest/optimizer.pt" ]]; then
+      cmd+=(--resume "$out_dir")
+      echo "resume $out_dir"
+    else
+      echo "ERROR: $out_dir has latest/trainer_state.pt but no optimizer.pt; cannot resume. Remove the incomplete run directory to start over." >&2
+      exit 1
+    fi
   fi
   echo "CMD: ${cmd[*]}"
   clear_distributed_env

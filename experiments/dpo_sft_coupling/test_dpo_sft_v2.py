@@ -329,7 +329,6 @@ class CheckpointAndDisk(unittest.TestCase):
                     for filename in (
                         "adapter_model.safetensors",
                         "adapter_config.json",
-                        "optimizer.pt",
                         "trainer_state.pt",
                     ):
                         path = os.path.join(directory, filename)
@@ -347,6 +346,7 @@ class CheckpointAndDisk(unittest.TestCase):
             self.assertFalse(os.path.isdir(os.path.join(tmp, "latest.tmp")))
             with open(os.path.join(tmp, "latest", "adapter_config.json"), encoding="utf-8") as handle:
                 self.assertEqual(handle.read(), "two")
+            self.assertFalse(os.path.isfile(os.path.join(tmp, "latest", "optimizer.pt")))
 
     def test_low_disk_raises_before_write(self):
         with tempfile.TemporaryDirectory() as tmp:

@@ -8,7 +8,6 @@ import shutil
 
 
 ADAPTER = 132187888
-OPTIMIZER = 264666938
 TOKENIZER = 15871340
 TRAINER_STATE = 64 * 1024
 
@@ -35,7 +34,7 @@ def main(argv=None) -> None:
         default="/home/jovyan/kruzhilov/soft_dpo/checkpoints/hsteer/4b/dpo_sft_coupling_v2",
     )
     args = parser.parse_args(argv)
-    latest = ADAPTER + OPTIMIZER + TRAINER_STATE
+    latest = ADAPTER + TRAINER_STATE
     adapters = 3 * (ADAPTER + 4096)
     per_run = latest + adapters + TOKENIZER + 8 * 1024 * 1024
     peak_temp = int(args.concurrent) * latest

@@ -11,7 +11,6 @@ from typing import Iterable, List, Optional
 REQUIRED_LATEST = (
     "adapter_model.safetensors",
     "adapter_config.json",
-    "optimizer.pt",
     "trainer_state.pt",
 )
 
@@ -57,7 +56,7 @@ def format_disk(snapshot: dict, next_write_bytes: int) -> str:
 
 def estimate_next_write_bytes(latest_bytes: int, adapter_bytes: int, concurrent_writers: int = 4) -> int:
     """Temporary latest plus the live latest, times concurrent writers, plus one adapter."""
-    live = max(int(latest_bytes), int(adapter_bytes) + 280 * 1024 * 1024)
+    live = max(int(latest_bytes), int(adapter_bytes) + 1024 * 1024)
     return int(concurrent_writers) * (live + live) + int(adapter_bytes)
 
 
@@ -81,7 +80,6 @@ def latest_is_readable(directory: str) -> bool:
         import torch
 
         torch.load(os.path.join(directory, "trainer_state.pt"), map_location="cpu", weights_only=False)
-        torch.load(os.path.join(directory, "optimizer.pt"), map_location="cpu", weights_only=False)
     except Exception:
         return False
     return True

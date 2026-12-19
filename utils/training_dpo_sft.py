@@ -378,8 +378,13 @@ def train_dpo_sft(args) -> None:
     start_step = 0
     elapsed_before = 0.0
     if resuming:
+        optimizer_path = os.path.join(load_from, "optimizer.pt")
+        if not os.path.isfile(optimizer_path):
+            raise FileNotFoundError(
+                f"--resume needs {optimizer_path}; this checkpoint did not save optimizer state"
+            )
         optimizer.load_state_dict(
-            torch.load(os.path.join(load_from, "optimizer.pt"), map_location="cpu", weights_only=False)
+            torch.load(optimizer_path, map_location="cpu", weights_only=False)
         )
         blob = torch.load(state_path, map_location="cpu", weights_only=False)
         start_step = int(blob["global_step"])
@@ -1082,7 +1087,6 @@ def train_dpo_sft(args) -> None:
 
         def _write(tmp_dir: str) -> None:
             policy.save_pretrained(tmp_dir)
-            torch.save(optimizer.state_dict(), os.path.join(tmp_dir, "optimizer.pt"))
             _save_rng(
                 os.path.join(tmp_dir, "trainer_state.pt"),
                 {
