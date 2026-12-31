@@ -33,7 +33,7 @@ from utils.dpo_sft_splits import (  # noqa: E402
     train_permutation,
     validation_indices,
 )
-from utils.training_dpo_sft import check_calibration_transfer  # noqa: E402
+from utils.training_dpo_sft import adam_median_row, check_calibration_transfer  # noqa: E402
 
 
 HERE = os.path.dirname(os.path.abspath(__file__))
@@ -265,6 +265,52 @@ class AggregationAndKl(unittest.TestCase):
                 self.assertEqual(handle.read(), before)
             loaded = load_fixed_splits(path)
             self.assertEqual(loaded["n_train"], 36299)
+
+
+class AdamMedianEmptySelfCosine(unittest.TestCase):
+    def _row(self, beta, batch, self_error, cosine):
+        return {
+            "global_step": 0,
+            "beta": beta,
+            "beta0": 0.1,
+            "loss_mode": "standard_sft",
+            "batch": batch,
+            "actual_lr": 0.0,
+            "diagnostic_lr": 1e-6,
+            "cos_adaptive_to_beta0": cosine,
+            "cos_full_update_to_beta0": cosine,
+            "cos_grad_to_beta0": cosine,
+            "sign_flip_adaptive": 0.2,
+            "update_norm_adaptive": 0.0042,
+            "update_norm_full": 0.0042,
+            "clip_coef": 1.0,
+            "cosine_precision": "fp64",
+            "cosine_valid": 1,
+            "self_cosine_error": self_error,
+            "active_coordinates": 10,
+            "total_coordinates": 20,
+            "sign_flip_count": 2.0,
+            "sign_flip_fraction": 0.2,
+            "cosine_invalid_reason": "",
+        }
+
+    def test_empty_self_cosine_error_stays_empty_off_beta0(self):
+        rows = [self._row(0.01, batch, "", 0.58 + 0.01 * batch) for batch in range(4)]
+        median = adam_median_row(rows)
+        self.assertEqual(median["batch"], "median")
+        self.assertEqual(median["self_cosine_error"], "")
+        self.assertAlmostEqual(median["cos_adaptive_to_beta0"], 0.595)
+
+    def test_numeric_self_cosine_error_is_median_at_beta0(self):
+        rows = [
+            self._row(0.1, 0, 0.0, 1.0),
+            self._row(0.1, 1, 0.0, 1.0),
+            self._row(0.1, 2, 2e-12, 1.0),
+            self._row(0.1, 3, 0.0, 1.0),
+        ]
+        median = adam_median_row(rows)
+        self.assertEqual(median["self_cosine_error"], 0.0)
+        self.assertEqual(median["cosine_valid"], 1)
 
 
 class CheckpointWithoutOptimizer(unittest.TestCase):

@@ -69,6 +69,52 @@ def _fixed_split_path() -> str:
     return os.path.join(REPO_ROOT, "experiments", "dpo_sft_coupling", "fixed_split.json")
 
 
+ADAM_MEDIAN_KEYS = (
+    "cos_adaptive_to_beta0",
+    "cos_full_update_to_beta0",
+    "cos_grad_to_beta0",
+    "sign_flip_adaptive",
+    "update_norm_adaptive",
+    "update_norm_full",
+    "clip_coef",
+    "self_cosine_error",
+    "active_coordinates",
+    "total_coordinates",
+    "sign_flip_count",
+    "sign_flip_fraction",
+)
+
+
+def median_adam_field(rows: Sequence[dict], key: str):
+    """Median of one adam-direction field.
+
+    ``self_cosine_error`` is filled only at beta == beta0. Other betas store an
+    empty cell, and that empty median must stay empty rather than become a float.
+    """
+    if key == "self_cosine_error":
+        values = []
+        for row in rows:
+            raw = row.get(key, "")
+            if raw is None or raw == "":
+                continue
+            values.append(float(raw))
+        if not values:
+            return ""
+        return float(np.nanmedian(values))
+    return float(np.nanmedian([float(row[key]) for row in rows]))
+
+
+def adam_median_row(rows: Sequence[dict]) -> dict:
+    median_row = dict(rows[0])
+    median_row["batch"] = "median"
+    for key in ADAM_MEDIAN_KEYS:
+        median_row[key] = median_adam_field(rows, key)
+    median_row["cosine_valid"] = int(all(int(row["cosine_valid"]) == 1 for row in rows))
+    median_row["cosine_precision"] = DIAGNOSTIC_REDUCTION
+    median_row["cosine_invalid_reason"] = ""
+    return median_row
+
+
 @contextmanager
 def _frozen_rng():
     cpu = torch.get_rng_state()
@@ -677,7 +723,11 @@ def train_dpo_sft(args) -> None:
             g_pref_norms.append(grad_list_norm(g_pref))
             g_sft_w_norms.append(grad_list_norm(g_sft_w))
             denom = grad_list_norm(g_sft_w)
-            ratios.append(grad_list_norm(g_pref) / denom if denom > 0 else float("inf"))
+            # Pure DPO sets the SFT weight to 0, so R = ||g_dpo|| / ||0|| is undefined.
+            if float(sft_scale) == 0.0:
+                ratios.append(float("nan"))
+            else:
+                ratios.append(grad_list_norm(g_pref) / denom if denom > 0 else float("inf"))
             cos_ds.append(grad_list_cosine(raw_dpo, raw_sft))
             cos_td.append(grad_list_cosine(total, g_pref))
             cos_ts.append(grad_list_cosine(total, g_sft_w))
@@ -699,8 +749,10 @@ def train_dpo_sft(args) -> None:
                 "adam_update_norm": adam_norm,
             }
         )
+        r_median = med(ratios)
+        r_text = "undefined" if float(sft_scale) == 0.0 else f"{r_median:.4g}"
         log(
-            f"[step {step}] grad_diag R={med(ratios):.4g} "
+            f"[step {step}] grad_diag R={r_text} "
             f"g_dpo={med(g_dpo_norms):.4g} g_sft={med(g_sft_norms):.4g}"
         )
 
@@ -812,27 +864,7 @@ def train_dpo_sft(args) -> None:
                     per_batch.append(row)
             for beta in betas:
                 rows = [row for row in per_batch if row["beta"] == beta]
-                median_row = dict(rows[0])
-                median_row["batch"] = "median"
-                for key in (
-                    "cos_adaptive_to_beta0",
-                    "cos_full_update_to_beta0",
-                    "cos_grad_to_beta0",
-                    "sign_flip_adaptive",
-                    "update_norm_adaptive",
-                    "update_norm_full",
-                    "clip_coef",
-                    "self_cosine_error",
-                    "active_coordinates",
-                    "total_coordinates",
-                    "sign_flip_count",
-                    "sign_flip_fraction",
-                ):
-                    median_row[key] = float(np.nanmedian([float(row[key]) for row in rows]))
-                median_row["cosine_valid"] = int(all(int(row["cosine_valid"]) == 1 for row in rows))
-                median_row["cosine_precision"] = DIAGNOSTIC_REDUCTION
-                median_row["cosine_invalid_reason"] = ""
-                adam_csv.write(median_row)
+                adam_csv.write(adam_median_row(rows))
         log(
             f"[step {step}] adam_direction betas={betas} modes={list(ADAM_MODES)} "
             f"diagnostic_lr={diagnostic_lr:.3e} actual_lr={actual_lr:.3e}"
