@@ -43,3 +43,11 @@ checkpoints/
 /tests/**
 /test/
 /test/**
+
+# Dynamic DPO experiment files. The catch-all `*` rule otherwise hides them.
+!lsc_dpo_steer.py
+!universal_batch_lsc_dpo_8gpu.sh
+!smoke_lsc_dpo.sh
+!experiments/
+!experiments/lsc_dpo/
+!experiments/lsc_dpo/*
