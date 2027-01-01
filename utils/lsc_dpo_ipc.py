@@ -60,12 +60,13 @@ def _require_id(name: str, value: str) -> str:
 
 
 class RoleLock:
-    """Exclusive lock for one role of one seed. Held for the whole attempt."""
+    """Exclusive lock for one worker of one seed. Held for the whole attempt."""
 
-    def __init__(self, pair_dir: str, role: str):
+    def __init__(self, pair_dir: str, role: str, worker_id: Optional[str] = None):
         self.pair_dir = os.path.abspath(pair_dir)
         self.role = str(role).upper()
-        self.path = os.path.join(self.pair_dir, f"role_{self.role}.lock")
+        self.worker_id = str(worker_id or self.role)
+        self.path = os.path.join(self.pair_dir, f"role_{self.worker_id}.lock")
         self.fd = None
 
     def acquire(self) -> None:
@@ -76,7 +77,7 @@ class RoleLock:
         except BlockingIOError as exc:
             os.close(fd)
             raise PairIPCError(
-                f"seed pair already has a live role {self.role} process in {self.pair_dir}"
+                f"seed pair already has a live worker {self.worker_id} process in {self.pair_dir}"
             ) from exc
         os.ftruncate(fd, 0)
         os.write(fd, f"{os.getpid()}\n".encode("utf-8"))
@@ -97,7 +98,7 @@ class RoleLock:
 
 
 def role_lock_held(pair_dir: str, role: str) -> bool:
-    path = os.path.join(os.path.abspath(pair_dir), f"role_{str(role).upper()}.lock")
+    path = os.path.join(os.path.abspath(pair_dir), f"role_{str(role)}.lock")
     if not os.path.isfile(path):
         return False
     fd = os.open(path, os.O_RDWR)
@@ -114,6 +115,31 @@ def role_lock_held(pair_dir: str, role: str) -> bool:
     return False
 
 
+def _pid_alive(pid) -> bool:
+    try:
+        os.kill(int(pid), 0)
+    except (OSError, TypeError, ValueError):
+        return False
+    return True
+
+
+def _registration_belongs(
+    record: Optional[dict],
+    attempt_id: str,
+    *,
+    require_live_pid: bool = False,
+) -> bool:
+    if not isinstance(record, dict):
+        return False
+    if str(record.get("attempt_id") or "") != str(attempt_id):
+        return False
+    if not record.get("owner"):
+        return False
+    if require_live_pid and not _pid_alive(record.get("pid")):
+        return False
+    return bool(record.get("ready"))
+
+
 def negotiate_pair_attempt(
     pair_dir: str,
     *,
@@ -123,21 +149,37 @@ def negotiate_pair_attempt(
     attempt_id: str,
     timeout_sec: float = 60.0,
     poll_sec: float = 0.05,
+    worker_id: Optional[str] = None,
+    partner_worker_id: Optional[str] = None,
 ) -> dict:
     """Agree one attempt_id before either side reads beta, ack, error, or ckpt.
 
-    Both roles must receive the same parent-issued ``attempt_id``. A leftover
-    session is never reused by PID or file age.
+    A held lock does not identify the attempt. Each worker registers its owner
+    token and attempt_id under ``attempt.lock``. Stale ready flags from a
+    previous attempt are discarded. A live partner registered for a different
+    attempt is a real conflict.
     """
     role = str(role).upper()
-    if role not in ("B", "C"):
-        raise ValueError(f"role must be B or C, got {role!r}")
+    worker = str(worker_id or role)
+    if partner_worker_id:
+        partner = str(partner_worker_id)
+    elif role == "B":
+        partner = "C"
+    elif role == "C":
+        partner = "B"
+    elif role == "A":
+        partner = "D"
+    elif role == "D":
+        partner = "A"
+    else:
+        raise ValueError(f"cannot infer partner for role {role!r}")
     experiment_id = _require_id("experiment_id", experiment_id)
     attempt_id = _require_id("attempt_id", attempt_id)
     pair_dir = os.path.abspath(pair_dir)
     os.makedirs(pair_dir, exist_ok=True)
     lock_path = os.path.join(pair_dir, "attempt.lock")
     state_path = os.path.join(pair_dir, "attempt.json")
+    owner = f"{os.getpid()}:{uuid.uuid4().hex}"
     deadline = time.monotonic() + float(timeout_sec)
     while True:
         fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o644)
@@ -147,8 +189,16 @@ def negotiate_pair_attempt(
             stored_attempt = str(state.get("attempt_id") or "")
             stored_experiment = str(state.get("experiment_id") or "")
             stored_seed = int(state.get("seed", -1)) if state else -1
-            partner = "C" if role == "B" else "B"
+            roles = dict(state.get("roles") or {})
+            partner_record = roles.get(partner) if isinstance(roles.get(partner), dict) else None
             partner_live = role_lock_held(pair_dir, partner)
+            partner_on_stored = bool(
+                stored_attempt
+                and partner_live
+                and _registration_belongs(
+                    partner_record, stored_attempt, require_live_pid=True
+                )
+            )
             if stored_attempt == attempt_id:
                 if stored_experiment != experiment_id or stored_seed != int(seed):
                     raise PairIPCError(
@@ -156,35 +206,48 @@ def negotiate_pair_attempt(
                         f"{stored_experiment!r} seed {stored_seed}, "
                         f"expected {experiment_id!r} seed {seed}"
                     )
-            elif stored_attempt and partner_live:
+            elif partner_on_stored and stored_attempt != attempt_id:
                 raise PairIPCError(
-                    f"attempt_id mismatch: live partner is on {stored_attempt!r}, "
-                    f"local role {role} got {attempt_id!r}"
+                    f"attempt_id mismatch: live partner {partner} is registered "
+                    f"for {stored_attempt!r}, local worker {worker} got {attempt_id!r}"
                 )
             else:
+                # Stale attempt.json, leftover ready flags, or a lock without
+                # a published owner do not identify the partner attempt.
                 state = {
                     "experiment_id": experiment_id,
                     "attempt_id": attempt_id,
                     "seed": int(seed),
                     "roles": {},
                 }
-            roles = dict(state.get("roles") or {})
-            roles[role] = {"ready": True}
-            state.update(
-                {
-                    "experiment_id": experiment_id,
-                    "attempt_id": attempt_id,
-                    "seed": int(seed),
-                    "roles": roles,
-                }
-            )
+                roles = {}
+            roles = {
+                key: value
+                for key, value in dict(state.get("roles") or {}).items()
+                if _registration_belongs(value if isinstance(value, dict) else None, attempt_id)
+            }
+            roles[worker] = {
+                "ready": True,
+                "owner": owner,
+                "attempt_id": attempt_id,
+                "role": role,
+                "worker_id": worker,
+                "pid": os.getpid(),
+            }
+            state = {
+                "experiment_id": experiment_id,
+                "attempt_id": attempt_id,
+                "seed": int(seed),
+                "roles": roles,
+            }
             _atomic_write_json(state_path, state)
-            partner = "C" if role == "B" else "B"
-            if roles.get(partner, {}).get("ready"):
+            if _registration_belongs(roles.get(partner), attempt_id):
                 return {
                     "experiment_id": experiment_id,
                     "attempt_id": attempt_id,
                     "seed": int(seed),
+                    "worker_id": worker,
+                    "partner_worker_id": partner,
                 }
         finally:
             try:
@@ -220,19 +283,52 @@ def agree_pair_start(
     seed: int,
     experiment_id: str,
     attempt_id: str,
-    output_b: str,
-    output_c: str,
+    output_b: Optional[str] = None,
+    output_c: Optional[str] = None,
     resume: bool,
     timeout_sec: float = 60.0,
     poll_sec: float = 0.05,
+    worker_id: Optional[str] = None,
+    partner_worker_id: Optional[str] = None,
+    output_self: Optional[str] = None,
+    output_partner: Optional[str] = None,
 ) -> dict:
-    """Joint B/C start decision. Both SUCCESS skip. One SUCCESS is an error."""
+    """Joint pair start decision. Both SUCCESS skip. One SUCCESS is an error."""
     role = str(role).upper()
-    status_b = _run_status(output_b)
-    status_c = _run_status(output_c)
+    worker = str(worker_id or role)
+    if partner_worker_id:
+        partner = str(partner_worker_id)
+    elif role == "B":
+        partner = "C"
+    elif role == "C":
+        partner = "B"
+    elif worker == "A":
+        partner = "D"
+    elif worker == "D":
+        partner = "A"
+    elif worker == "A0":
+        partner = "A1"
+    elif worker == "A1":
+        partner = "A0"
+    else:
+        raise PairIPCError(f"cannot infer start partner for worker {worker!r}")
+    left_dir = output_self if output_self is not None else output_b
+    right_dir = output_partner if output_partner is not None else output_c
+    if left_dir is None or right_dir is None:
+        raise PairIPCError("pair start needs both output directories")
+    # Keep B/C status keys for the historical protocol; also record worker ids.
+    if worker in ("C", "D", "A1"):
+        status_b = _run_status(right_dir)
+        status_c = _run_status(left_dir)
+        output_left, output_right = right_dir, left_dir
+    else:
+        status_b = _run_status(left_dir)
+        status_c = _run_status(right_dir)
+        output_left, output_right = left_dir, right_dir
     payload = {
         "kind": "start",
         "role": role,
+        "worker_id": worker,
         "seed": int(seed),
         "experiment_id": experiment_id,
         "attempt_id": attempt_id,
@@ -242,8 +338,7 @@ def agree_pair_start(
     }
     channel_dir = os.path.join(os.path.abspath(pair_dir), "attempts", attempt_id)
     os.makedirs(channel_dir, exist_ok=True)
-    own_path = os.path.join(channel_dir, f"start_{role}.json")
-    partner = "C" if role == "B" else "B"
+    own_path = os.path.join(channel_dir, f"start_{worker}.json")
     partner_path = os.path.join(channel_dir, f"start_{partner}.json")
     _atomic_write_json(own_path, payload)
     deadline = time.monotonic() + float(timeout_sec)
@@ -257,7 +352,16 @@ def agree_pair_start(
                 f"timeout waiting for partner start agreement after {timeout_sec}s"
             )
         time.sleep(float(poll_sec))
-    _validate_identity(partner_payload, experiment_id, attempt_id, seed, partner, "start")
+    partner_role = str(partner_payload.get("role") or partner)
+    _validate_identity(
+        partner_payload,
+        experiment_id,
+        attempt_id,
+        seed,
+        partner_role,
+        "start",
+        worker_id=partner,
+    )
     statuses = {status_b, status_c, partner_payload.get("status_b"), partner_payload.get("status_c")}
     if status_b == "success" and status_c == "success":
         if partner_payload.get("status_b") == "success" and partner_payload.get("status_c") == "success":
@@ -265,7 +369,7 @@ def agree_pair_start(
         raise PairIPCError("pair SUCCESS state changed during start agreement")
     if (status_b == "success") != (status_c == "success"):
         raise PairIPCError(
-            f"pair seed {seed} has mixed SUCCESS state: B={status_b} C={status_c}. "
+            f"pair seed {seed} has mixed SUCCESS state: left={status_b} right={status_c}. "
             "Refusing to load a model until both sides agree."
         )
     if bool(partner_payload.get("resume")) != bool(resume):
@@ -274,9 +378,15 @@ def agree_pair_start(
         )
     if "success" in statuses and (status_b != "success" or status_c != "success"):
         raise PairIPCError(
-            f"pair seed {seed} start reports disagree: local B={status_b} C={status_c}"
+            f"pair seed {seed} start reports disagree: local left={status_b} right={status_c}"
         )
-    return {"action": "run", "status_b": status_b, "status_c": status_c}
+    return {
+        "action": "run",
+        "status_b": status_b,
+        "status_c": status_c,
+        "output_left": output_left,
+        "output_right": output_right,
+    }
 
 
 def _validate_identity(
@@ -286,6 +396,7 @@ def _validate_identity(
     seed: int,
     role: str,
     kind: str,
+    worker_id: Optional[str] = None,
 ) -> None:
     if not isinstance(payload, dict):
         raise PairIPCError(f"{kind} message is not an object")
@@ -301,6 +412,12 @@ def _validate_identity(
         )
     if int(payload.get("seed", -1)) != int(seed):
         raise PairIPCError(f"{kind} seed {payload.get('seed')!r} != {seed}")
+    want_worker = str(worker_id or role)
+    got_worker = str(payload.get("worker_id") or "")
+    if got_worker:
+        if got_worker.upper() != want_worker.upper():
+            raise PairIPCError(f"{kind} worker_id {got_worker!r} != {want_worker!r}")
+        return
     if str(payload.get("role", "")).upper() != str(role).upper():
         raise PairIPCError(f"{kind} role {payload.get('role')!r} != {role}")
 
@@ -318,12 +435,22 @@ class PairBetaChannel:
         attempt_id: str,
         timeout_sec: float = 7200.0,
         poll_sec: float = 0.05,
+        worker_id: Optional[str] = None,
+        partner_worker_id: Optional[str] = None,
     ):
         role = str(role).upper()
-        if role not in ("B", "C"):
-            raise ValueError(f"role must be B or C, got {role!r}")
+        worker = str(worker_id or role)
+        allowed = {"B", "C", "A", "D", "A0", "A1"}
+        if worker not in allowed and role not in allowed:
+            raise ValueError(f"unsupported pair worker {worker!r}")
         self.pair_dir = os.path.abspath(pair_dir)
         self.role = role
+        self.worker_id = worker
+        self.partner_worker_id = (
+            str(partner_worker_id)
+            if partner_worker_id
+            else {"B": "C", "C": "B", "A": "D", "D": "A", "A0": "A1", "A1": "A0"}[worker]
+        )
         self.seed = int(seed)
         self.experiment_id = _require_id("experiment_id", experiment_id)
         self.attempt_id = _require_id("attempt_id", attempt_id)
@@ -340,6 +467,7 @@ class PairBetaChannel:
         payload = {
             "kind": kind,
             "role": self.role,
+            "worker_id": self.worker_id,
             "seed": self.seed,
             "experiment_id": self.experiment_id,
             "attempt_id": self.attempt_id,
@@ -350,7 +478,7 @@ class PairBetaChannel:
 
     def publish_error(self, message: str, step: Optional[int] = None) -> None:
         _atomic_write_json(
-            self._path(f"error_{self.role}.json"),
+            self._path(f"error_{self.worker_id}.json"),
             self._identity(
                 "error",
                 step=None if step is None else int(step),
@@ -359,7 +487,7 @@ class PairBetaChannel:
         )
 
     def partner_error(self) -> Optional[dict]:
-        partner = "C" if self.role == "B" else "B"
+        partner = self.partner_worker_id
         payload = _read_json(self._path(f"error_{partner}.json"))
         if not payload:
             return None
@@ -371,6 +499,7 @@ class PairBetaChannel:
                 self.seed,
                 partner,
                 "error",
+                worker_id=partner,
             )
         except PairIPCError:
             return None
@@ -406,6 +535,7 @@ class PairBetaChannel:
                     self.seed,
                     partner,
                     kind,
+                    worker_id=partner,
                 )
                 if int(payload.get("global_step", -1)) != int(step):
                     raise PairIPCError(
@@ -469,12 +599,12 @@ class PairBetaChannel:
 
     def publish_checkpoint(self, step: int) -> None:
         _atomic_write_json(
-            self._path(f"ckpt_{self.role}_step_{int(step):06d}.json"),
+            self._path(f"ckpt_{self.worker_id}_step_{int(step):06d}.json"),
             self._identity("checkpoint", global_step=int(step)),
         )
 
     def wait_partner_checkpoint(self, step: int) -> dict:
-        partner = "C" if self.role == "B" else "B"
+        partner = self.partner_worker_id
         path = self._path(f"ckpt_{partner}_step_{int(step):06d}.json")
         return self._wait_message(path, "checkpoint", partner, step, None)
 

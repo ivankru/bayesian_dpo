@@ -56,3 +56,12 @@ checkpoints/
 !experiments/
 !experiments/lsc_dpo/
 !experiments/lsc_dpo/*
+!lsc_scale_ad_steer.py
+!universal_batch_lsc_scale_ad_8gpu.sh
+!universal_batch_lsc_scale_ad_wave4a.sh
+!universal_batch_lsc_scale_ad_wave4b.sh
+!universal_batch_lsc_scale_ad_wave4a_resume.sh
+!universal_batch_lsc_scale_ad_wave4b_resume.sh
+!smoke_lsc_scale_ad.sh
+!smoke_lsc_scale_aa_legacy.sh
+!smoke_lsc_scale_aa_strict.sh

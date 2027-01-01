@@ -49,10 +49,15 @@ def main(argv=None) -> None:
     parser.add_argument("--min-free-disk-gb", type=float, default=MIN_FREE_GB)
     parser.add_argument("--keep-last", type=int, default=2)
     parser.add_argument("--snapshots", type=int, default=3)
+    parser.add_argument(
+        "--no-shadow",
+        action="store_true",
+        help="A/D and A/A checkpoints do not store shadow AdamW state.",
+    )
     args = parser.parse_args(argv)
 
     latest_c = ADAPTER + OPTIMIZER + TRAINER_STATE
-    latest_b = latest_c + SHADOW
+    latest_b = latest_c if args.no_shadow else latest_c + SHADOW
     n_b = int(args.runs) // 2
     n_c = int(args.runs) - n_b
     adapters = int(args.snapshots) * (ADAPTER + 4096)

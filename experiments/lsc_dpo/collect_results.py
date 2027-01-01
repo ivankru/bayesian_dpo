@@ -215,6 +215,8 @@ def inspect_pair(
     pre_margin = []
     pre_dpo = []
     pre_grad = []
+    viol_margin, viol_dpo, viol_grad = [], [], []
+    invalid_margin, invalid_dpo, invalid_grad = [], [], []
     for step in expected:
         row_b = idx_b.get(step)
         row_c = idx_c.get(step)
@@ -240,17 +242,22 @@ def inspect_pair(
         if beta_b is not None:
             beta_values.append(beta_b)
         if first_activation is None:
-            for key, bucket in (
-                ("own_reference_adjusted_margin", pre_margin),
-                ("standard_dpo_loss", pre_dpo),
-                ("gradient_norm", pre_grad),
+            for key, bucket, viol, invalid in (
+                ("own_reference_adjusted_margin", pre_margin, viol_margin, invalid_margin),
+                ("standard_dpo_loss", pre_dpo, viol_dpo, invalid_dpo),
+                ("gradient_norm", pre_grad, viol_grad, invalid_grad),
             ):
                 left = _finite(row_b.get(key, row_b.get("reference_adjusted_margin") if key.startswith("own_") else None))
                 right = _finite(row_c.get(key, row_c.get("reference_adjusted_margin") if key.startswith("own_") else None))
-                if left is None or right is None or not _close(left, right):
+                if left is None or right is None:
+                    invalid.append(step)
+                    errors.append(f"seed {seed} step {step} pre-activation {key} is invalid")
+                    continue
+                delta = abs(left - right)
+                bucket.append((step, delta))
+                if not _close(left, right):
+                    viol.append(step)
                     errors.append(f"seed {seed} step {step} pre-activation {key} diverged")
-                elif left is not None and right is not None:
-                    bucket.append(abs(left - right))
 
     metrics = {role: _full_row(path, max_steps) for role, path in dirs.items()}
     if require_full and not monitor:
@@ -290,9 +297,27 @@ def inspect_pair(
         "activation_absent": first_activation is None,
         "beta_min": min(beta_values) if beta_values else None,
         "beta_max": max(beta_values) if beta_values else None,
-        "pre_activation_max_abs_margin": max(pre_margin) if pre_margin else 0.0,
-        "pre_activation_max_abs_dpo": max(pre_dpo) if pre_dpo else 0.0,
-        "pre_activation_max_abs_grad": max(pre_grad) if pre_grad else 0.0,
+        "pre_activation_max_abs_margin": max((item[1] for item in pre_margin), default=0.0),
+        "pre_activation_max_abs_dpo": max((item[1] for item in pre_dpo), default=0.0),
+        "pre_activation_max_abs_grad": max((item[1] for item in pre_grad), default=0.0),
+        "pre_activation_mean_abs_margin": (
+            sum(item[1] for item in pre_margin) / len(pre_margin) if pre_margin else 0.0
+        ),
+        "pre_activation_mean_abs_dpo": (
+            sum(item[1] for item in pre_dpo) / len(pre_dpo) if pre_dpo else 0.0
+        ),
+        "pre_activation_mean_abs_grad": (
+            sum(item[1] for item in pre_grad) / len(pre_grad) if pre_grad else 0.0
+        ),
+        "pre_activation_violations_margin": len(viol_margin),
+        "pre_activation_violations_dpo": len(viol_dpo),
+        "pre_activation_violations_grad": len(viol_grad),
+        "pre_activation_first_violation_margin": viol_margin[0] if viol_margin else None,
+        "pre_activation_first_violation_dpo": viol_dpo[0] if viol_dpo else None,
+        "pre_activation_first_violation_grad": viol_grad[0] if viol_grad else None,
+        "pre_activation_invalid_margin": invalid_margin,
+        "pre_activation_invalid_dpo": invalid_dpo,
+        "pre_activation_invalid_grad": invalid_grad,
         "diagnostics_B": diag,
         "monitor": bool(monitor),
         "n_steps_B": len(idx_b),
@@ -323,6 +348,7 @@ def collect(args) -> dict:
     diffs = {name: [] for name in ("C-B", "B-A", "C-A")}
     extra_diffs = {metric: {name: [] for name in ("C-B", "B-A", "C-A")} for metric in EXTRA}
     monitor = bool(getattr(args, "monitor", False))
+    diagnostic = bool(getattr(args, "diagnostic", False))
     require_full = int(args.step) >= MAIN_STEPS and int(getattr(args, "max_steps", MAIN_STEPS)) >= MAIN_STEPS
     for seed in SEEDS:
         dirs = {
@@ -347,6 +373,7 @@ def collect(args) -> dict:
     summary = {
         "primary": PRIMARY,
         "monitor": monitor,
+        "diagnostic": diagnostic,
         "ok": not errors,
         "errors": errors,
         "per_seed": per_seed,
@@ -363,8 +390,11 @@ def collect(args) -> dict:
             summary["paired"][f"{metric}_{name}"]["per_seed"] = [
                 row.get(f"{metric}_{name}") for row in per_seed
             ]
-    if errors and not monitor:
+    if errors and not monitor and not diagnostic:
         raise CollectError("final summary rejected the runs:\n" + "\n".join(errors))
+    if diagnostic:
+        summary["report_kind"] = "diagnostic"
+        summary["ok"] = False if errors else True
     return summary
 
 
@@ -381,6 +411,11 @@ def main(argv=None) -> None:
     parser.add_argument("--step", type=int, default=500)
     parser.add_argument("--max-steps", type=int, default=500)
     parser.add_argument("--monitor", action="store_true")
+    parser.add_argument(
+        "--diagnostic",
+        action="store_true",
+        help="Print a marked diagnostic report even when the strict summary would reject.",
+    )
     parser.add_argument("--out", default=None)
     args = parser.parse_args(argv)
     try:

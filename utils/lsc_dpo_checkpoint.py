@@ -67,16 +67,22 @@ def validate_lsc_checkpoint(
     expected_step: Optional[int] = None,
     train_order_sha256: Optional[str] = None,
     require_shadow: Optional[bool] = None,
+    require_controller: Optional[bool] = None,
+    replay_sha256: Optional[str] = None,
+    worker_id: Optional[str] = None,
 ) -> dict:
     """Read one checkpoint and check identity, optimizer, scheduler, and controller."""
     role = str(role).upper()
     need_shadow = bool(role == "B" if require_shadow is None else require_shadow)
+    need_controller = bool(role in ("B", "C") if require_controller is None else require_controller)
     if not lsc_latest_is_readable(directory, require_shadow=need_shadow):
         raise RuntimeError(f"unreadable LSC checkpoint in {directory}")
     blob = torch.load(os.path.join(directory, "trainer_state.pt"), map_location="cpu", weights_only=False)
     optimizer = torch.load(os.path.join(directory, "optimizer.pt"), map_location="cpu", weights_only=False)
     if str(blob.get("role", "")).upper() != role:
         raise RuntimeError(f"{directory} role {blob.get('role')!r} != {role}")
+    if worker_id is not None and str(blob.get("worker_id") or blob.get("role") or "") != str(worker_id):
+        raise RuntimeError(f"{directory} worker_id {blob.get('worker_id')!r} != {worker_id}")
     if int(blob.get("seed", -1)) != int(seed):
         raise RuntimeError(f"{directory} seed {blob.get('seed')!r} != {seed}")
     stored_experiment = str(blob.get("experiment_id") or blob.get("run_id") or "")
@@ -89,7 +95,11 @@ def validate_lsc_checkpoint(
         raise RuntimeError(f"{directory} global_step {step} != {expected_step}")
     if train_order_sha256 is not None and blob.get("train_order_sha256") != train_order_sha256:
         raise RuntimeError(f"{directory} train_order hash mismatch")
-    if "scheduler" not in blob or "controller" not in blob:
+    if replay_sha256 is not None and blob.get("replay_sha256") != replay_sha256:
+        raise RuntimeError(f"{directory} replay hash mismatch")
+    if "scheduler" not in blob:
+        raise RuntimeError(f"{directory} is missing scheduler state")
+    if need_controller and "controller" not in blob:
         raise RuntimeError(f"{directory} is missing scheduler or controller state")
     if not isinstance(optimizer, dict) or "state" not in optimizer:
         raise RuntimeError(f"{directory} optimizer state is incomplete")
@@ -100,10 +110,11 @@ def validate_lsc_checkpoint(
         if "exp_avg" not in shadow or "exp_avg_sq" not in shadow:
             raise RuntimeError(f"{directory} shadow AdamW state is incomplete")
         blob["shadow"] = shadow
-    controller = blob["controller"]
-    for key in ("beta0", "beta_prev", "z_target", "gain", "tau_start", "active"):
-        if key not in controller:
-            raise RuntimeError(f"{directory} controller is missing {key}")
+    if need_controller:
+        controller = blob["controller"]
+        for key in ("beta0", "beta_prev", "z_target", "gain", "tau_start", "active"):
+            if key not in controller:
+                raise RuntimeError(f"{directory} controller is missing {key}")
     blob["optimizer"] = optimizer
     blob["directory"] = directory
     return blob
@@ -223,34 +234,61 @@ def validated_pair_step(
     seed: int,
     experiment_id: str,
     train_order_sha256: Optional[str] = None,
+    role_b: str = "B",
+    role_c: str = "C",
+    worker_b: Optional[str] = None,
+    worker_c: Optional[str] = None,
+    replay_sha256: Optional[str] = None,
+    require_controller: Optional[bool] = None,
 ) -> int:
-    """Highest step whose B and C checkpoints both validate. Names alone are not enough."""
+    """Highest step whose pair checkpoints both validate. Names alone are not enough."""
     common = sorted(set(list_step_checkpoints(dir_b)) & set(list_step_checkpoints(dir_c)), reverse=True)
     errors = []
     for step in common:
         try:
             blob_b = validate_lsc_checkpoint(
                 step_ckpt_dir(dir_b, step),
-                role="B",
+                role=role_b,
                 seed=seed,
                 experiment_id=experiment_id,
                 expected_step=step,
                 train_order_sha256=train_order_sha256,
+                replay_sha256=replay_sha256,
+                worker_id=worker_b,
+                require_controller=require_controller,
             )
             blob_c = validate_lsc_checkpoint(
                 step_ckpt_dir(dir_c, step),
-                role="C",
+                role=role_c,
                 seed=seed,
                 experiment_id=experiment_id,
                 expected_step=step,
                 train_order_sha256=train_order_sha256,
+                replay_sha256=replay_sha256,
+                worker_id=worker_c,
+                require_controller=require_controller,
             )
             if blob_b.get("train_order_sha256") != blob_c.get("train_order_sha256"):
                 raise RuntimeError(f"pair step {step} train_order hashes differ")
-            ctrl_b = blob_b["controller"]
-            ctrl_c = blob_c["controller"]
-            if abs(float(ctrl_b["beta_prev"]) - float(ctrl_c["beta_prev"])) > 1e-12:
-                raise RuntimeError(f"pair step {step} controller beta differs")
+            if require_controller is False or (
+                require_controller is None and str(role_b).upper() not in ("B", "C")
+            ):
+                if blob_b.get("replay_sha256") != blob_c.get("replay_sha256"):
+                    raise RuntimeError(f"pair step {step} replay hashes differ")
+            else:
+                ctrl_b = blob_b["controller"]
+                ctrl_c = blob_c["controller"]
+                if abs(float(ctrl_b["beta_prev"]) - float(ctrl_c["beta_prev"])) > 1e-12:
+                    raise RuntimeError(f"pair step {step} controller beta differs")
+            for blob in (blob_b, blob_c):
+                for key in ("torch_rng", "py_rng", "np_rng"):
+                    if key not in blob:
+                        raise RuntimeError(f"pair step {step} is missing {key}")
+            if str(role_b).upper() == str(role_c).upper():
+                left = blob_b["torch_rng"]
+                right = blob_c["torch_rng"]
+                if hasattr(left, "equal") and not left.equal(right):
+                    raise RuntimeError(f"pair step {step} torch_rng differs")
             return int(step)
         except Exception as exc:
             errors.append(f"step {step}: {exc}")
@@ -269,6 +307,7 @@ def write_pair_confirmed(
     seed: int,
     *,
     attempt_id: Optional[str] = None,
+    writer: str = "B",
 ) -> None:
     os.makedirs(pair_dir, exist_ok=True)
     path = os.path.join(pair_dir, "confirmed.json")
@@ -282,7 +321,7 @@ def write_pair_confirmed(
         "run_id": str(experiment_id),
         "seed": int(seed),
         "attempt_id": None if attempt_id is None else str(attempt_id),
-        "writer": "B",
+        "writer": str(writer),
     }
     with open(tmp, "w", encoding="utf-8") as handle:
         json.dump(payload, handle, indent=2)

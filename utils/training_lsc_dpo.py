@@ -291,7 +291,7 @@ def _rollback_outputs(output_dir: str, start_step: int) -> None:
 
 
 def train_lsc_dpo(args) -> None:
-    from utils.training import ensure_output_dir_lock
+    from utils.output_dir_lock import ensure_output_dir_lock
 
     if args.dataset != "helpsteer3":
         raise ValueError("lsc_dpo_steer is wired to HelpSteer3-Preference only")
@@ -320,6 +320,8 @@ def train_lsc_dpo(args) -> None:
             experiment_id=args.experiment_id,
             attempt_id=args.attempt_id,
             timeout_sec=min(120.0, float(args.ipc_timeout_sec)),
+            worker_id=str(getattr(args, "worker_id", None) or args.role),
+            partner_worker_id=("C" if args.role == "B" else "B"),
         )
         dirs = _pair_output_dirs(args)
         decision = agree_pair_start(

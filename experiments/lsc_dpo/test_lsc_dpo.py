@@ -189,6 +189,40 @@ class ShadowAdamTests(unittest.TestCase):
         self.assertTrue(torch.allclose(shadow.exp_avg_sq[0], ref.state[left]["exp_avg_sq"], atol=1e-6))
         self.assertTrue(torch.allclose(shadow.exp_avg_sq[1], ref.state[right]["exp_avg_sq"], atol=1e-6))
 
+    def test_none_grad_adaptive_update_is_zero_after_moments(self):
+        torch.manual_seed(4)
+        left = nn.Parameter(torch.randn(4))
+        right = nn.Parameter(torch.randn(4))
+        opt = torch.optim.AdamW([left, right], lr=1e-3, betas=(0.9, 0.999), eps=1e-8, weight_decay=0.0)
+        shadow = ShadowAdamW([left, right], betas=(0.9, 0.999), eps=1e-8)
+        first = [torch.randn_like(left), torch.randn_like(right)]
+        shadow.update_moments(first, scale=1.0)
+        left.grad = first[0].clone()
+        right.grad = first[1].clone()
+        opt.step()
+        moments_before = [tensor.detach().clone() for tensor in shadow.exp_avg]
+        steps_before = list(shadow.steps)
+        grads = [torch.randn_like(left), None]
+        shadow.update_moments(grads, scale=1.0)
+        updates = shadow.adaptive_updates(lr=1e-3, grads=grads)
+        self.assertTrue(torch.equal(updates[1], torch.zeros_like(right, dtype=torch.float32)))
+        self.assertEqual(shadow.steps, [steps_before[0] + 1, steps_before[1]])
+        self.assertTrue(torch.equal(shadow.exp_avg[1], moments_before[1]))
+        report = shadow_diagnostics(
+            params=[left, right],
+            optimizer=opt,
+            shadow=shadow,
+            grads=grads,
+            beta0=0.1,
+            beta_t=0.1,
+            lr=1e-3,
+            update_shadow=False,
+        )
+        self.assertTrue(math.isfinite(report["adaptive_update_norm_N"]))
+        hypo = shadow.hypothetical_update(grads, scale=1.0, lr=1e-3)
+        self.assertTrue(torch.equal(hypo[1], torch.zeros_like(right, dtype=torch.float32)))
+        self.assertEqual(shadow.steps[1], steps_before[1])
+
     def test_second_moment_formula(self):
         eps = 1e-8
         beta2 = 0.999
@@ -415,26 +449,10 @@ class IPCTests(unittest.TestCase):
             lock_b = RoleLock(pair_dir, "B")
             lock_b.acquire()
             queue = Queue()
-
-            def join(role, attempt):
-                try:
-                    negotiate_pair_attempt(
-                        pair_dir,
-                        role=role,
-                        seed=43,
-                        experiment_id="expA",
-                        attempt_id=attempt,
-                        timeout_sec=1.0,
-                        poll_sec=0.01,
-                    )
-                    queue.put((role, "ok"))
-                except Exception as exc:
-                    queue.put((role, type(exc).__name__, str(exc)))
-
-            worker_b = Process(target=join, args=("B", "same"))
+            worker_b = Process(target=_negotiate_join, args=(pair_dir, "B", "same", queue))
             worker_b.start()
             time.sleep(0.1)
-            worker_c = Process(target=join, args=("C", "other"))
+            worker_c = Process(target=_negotiate_join, args=(pair_dir, "C", "other", queue))
             worker_c.start()
             worker_b.join(timeout=5)
             worker_c.join(timeout=5)
@@ -520,6 +538,9 @@ class SplitAndCheckpointTests(unittest.TestCase):
                             "run_id": "expA",
                             "train_order_sha256": "abc",
                             "scheduler": {"last_epoch": 2},
+                            "torch_rng": torch.get_rng_state(),
+                            "py_rng": (3, tuple(range(625)), None),
+                            "np_rng": ("MT19937", None, 0, 0, 0.0),
                             "controller": {
                                 "beta0": 0.1,
                                 "beta_prev": 0.1,
@@ -884,6 +905,22 @@ class LauncherAttemptIdTest(unittest.TestCase):
         proc = subprocess.run(["bash", self._launcher()], env=env, text=True, capture_output=True)
         self.assertNotEqual(proc.returncode, 0)
         self.assertIn("shared ATTEMPT_ID", proc.stderr + proc.stdout)
+
+
+def _negotiate_join(pair_dir, role, attempt, queue):
+    try:
+        negotiate_pair_attempt(
+            pair_dir,
+            role=role,
+            seed=43,
+            experiment_id="expA",
+            attempt_id=attempt,
+            timeout_sec=1.0,
+            poll_sec=0.01,
+        )
+        queue.put((role, "ok"))
+    except Exception as exc:
+        queue.put((role, type(exc).__name__, str(exc)))
 
 
 def _integration_entry(payload):

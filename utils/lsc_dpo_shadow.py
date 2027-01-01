@@ -107,10 +107,24 @@ class ShadowAdamW:
             )
             self.steps[index] = int(self.steps[index]) + 1
 
-    def adaptive_updates(self, *, lr: float) -> List[torch.Tensor]:
-        """Bias-corrected adaptive update from the current shadow moments."""
+    def adaptive_updates(
+        self,
+        *,
+        lr: float,
+        grads: Optional[Sequence[Optional[torch.Tensor]]] = None,
+    ) -> List[torch.Tensor]:
+        """Bias-corrected adaptive update from the current shadow moments.
+
+        If ``grads[i]`` is None, the adaptive component is zero. Accumulated
+        moments and the per-parameter counter stay unchanged.
+        """
+        if grads is not None and len(grads) != len(self.params):
+            raise ValueError("shadow adaptive updates received the wrong grad list")
         parts = []
         for index, param in enumerate(self.params):
+            if grads is not None and grads[index] is None:
+                parts.append(torch.zeros_like(param, dtype=torch.float32))
+                continue
             step = int(self.steps[index])
             if step <= 0:
                 parts.append(torch.zeros_like(param, dtype=torch.float32))
@@ -132,7 +146,7 @@ class ShadowAdamW:
     ) -> List[torch.Tensor]:
         """Advance shadow moments with ``scale * g`` and return per-parameter updates."""
         self.update_moments(grads, scale=scale)
-        return self.adaptive_updates(lr=lr)
+        return self.adaptive_updates(lr=lr, grads=grads)
 
 
 def current_grads(params: Sequence[torch.nn.Parameter]) -> List[Optional[torch.Tensor]]:
@@ -347,7 +361,7 @@ def shadow_diagnostics(
     if update_shadow:
         update_n = shadow.hypothetical_update(grads, scale=scale, lr=lr)
     else:
-        update_n = shadow.adaptive_updates(lr=lr)
+        update_n = shadow.adaptive_updates(lr=lr, grads=grads)
     report = compare_adaptive_updates(update_b, update_n, lr=lr)
     group = optimizer.param_groups[0]
     real_sq = []

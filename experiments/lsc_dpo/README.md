@@ -48,4 +48,34 @@ python experiments/lsc_dpo/collect_results.py --monitor
 
 The previous successful smoke remains in `checkpoints/hsteer/4b/lsc_dpo_v1_smoke/hsteer_4b_batch24_lr1e6_*_seed_43`. New smokes use a fresh attempt directory so a repeated test actually runs.
 
-`collect_results.py` rejects missing CSVs, duplicate steps, unfinished pairs, mismatched beta/LR/batch hashes, incompatible configs, and incomplete full validation. `--monitor` prints unfinished runs and marks them as such.
+`collect_results.py` rejects missing CSVs, duplicate steps, unfinished pairs, mismatched beta/LR/batch hashes, incompatible configs, and incomplete full validation. `--monitor` prints unfinished runs and marks them as such. `--diagnostic` prints a marked report that still lists every finite pre-activation difference, including values above the old tolerance.
+
+# Scale-only A/D and A/A diagnostics
+
+New A and D runs write to `checkpoints/hsteer/4b/lsc_scale_ad_v1/<experiment_id>/seed_<seed>/<worker>/`. Historical A, B, and C trees stay read-only.
+
+- Role A: `L(beta0)` with `beta0=0.1`
+- Role D: `(beta_replay[t]/beta0) * L(beta0)`. `beta0` stays inside softplus. The scale is detached and applied to the loss before backward.
+- A and D read one frozen B schedule. They do not run a live controller.
+- Combat A/D uses `--determinism-mode legacy`. Strict mode is a separate protocol and a separate `experiment_id`.
+- A/A uses workers `A0` and `A1`. Only `A0` writes pair confirmation.
+
+If A/A hashes diverge, find the first differing step and stage. Do not raise the match tolerance.
+
+```bash
+# A/A legacy, then strict only if legacy diverges
+bash /home/jovyan/kruzhilov/smoke_lsc_scale_aa_legacy.sh
+bash /home/jovyan/kruzhilov/smoke_lsc_scale_aa_strict.sh
+
+# short A/D smoke with a local synthetic scale, then combat A/D
+bash /home/jovyan/kruzhilov/smoke_lsc_scale_ad.sh
+bash /home/jovyan/kruzhilov/universal_batch_lsc_scale_ad_wave4a.sh
+bash /home/jovyan/kruzhilov/universal_batch_lsc_scale_ad_wave4b.sh
+bash /home/jovyan/kruzhilov/universal_batch_lsc_scale_ad_8gpu.sh
+
+python experiments/lsc_dpo/collect_scale_ad.py
+python experiments/lsc_dpo/collect_results.py --diagnostic
+```
+
+Dry-run: `DRY_RUN=1 bash /home/jovyan/kruzhilov/universal_batch_lsc_scale_ad_8gpu.sh`.
+A/D smoke keeps `--max-steps 500` and `--stop-after-steps 4`, so warmup stays on the 500-step horizon. Scale becomes 3 at step 3, where the learning rate is already nonzero.
