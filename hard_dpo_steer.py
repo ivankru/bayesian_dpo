@@ -39,6 +39,7 @@ def main(
     base_model: str = "3b",
     batch_size: int = 8,
     lr: float = 2e-5,
+    lr_schedule: str = "linear",
     beta: float = 0.2,
     hard_loss_type: str = "dpo",
     simpo_gamma: float = 1.0,
@@ -129,6 +130,7 @@ def main(
         epochs=epochs,
         batch_size=batch_size,
         lr=lr,
+        lr_schedule=lr_schedule,
         beta=beta,
         simpo_gamma=simpo_gamma,
         output_dir=output_dir,
@@ -204,6 +206,16 @@ if __name__ == "__main__":
     )
     parser.add_argument("--batch-size", "-b", type=int, default=8, help="Batch size for train and validation (default: 8).")
     parser.add_argument("--lr", type=float, default=2e-5, help="Learning rate (default: 2e-5).")
+    parser.add_argument(
+        "--lr-schedule",
+        type=str,
+        choices=["linear", "constant"],
+        default="linear",
+        help=(
+            "Learning-rate schedule. linear (default): warmup over max(10, steps//20), "
+            "then linear decay to 0. constant: configured --lr on every step."
+        ),
+    )
     parser.add_argument(
         "--optimizer",
         type=_optimizer_type,
@@ -322,6 +334,7 @@ if __name__ == "__main__":
         base_model=args.base_model,
         batch_size=args.batch_size,
         lr=args.lr,
+        lr_schedule=args.lr_schedule,
         beta=args.beta,
         hard_loss_type=args.hard_loss_type,
         simpo_gamma=args.simpo_gamma,

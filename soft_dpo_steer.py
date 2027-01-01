@@ -46,7 +46,7 @@ class SoftDPOConfig:
     """Single source of truth for soft/bayes-DPO run hyperparameters.
 
     CLI-overridable fields have defaults here. Some fields
-    (p_pred_target_temperature, val_entropy_*, capability_eval_*) are not exposed on the CLI —
+    (p_pred_target_temperature, val_entropy sample sizes, capability_eval_*) are not exposed on the CLI —
     they come from config.base_config and change with config commits,
     not launch flags (to keep experiments comparable).
     """
@@ -64,6 +64,7 @@ class SoftDPOConfig:
     use_bayes: bool = False
     batch_size: int = 8
     lr: float = 3e-5
+    lr_schedule: str = "linear"
     optimizer_name: str = "AdamW"
     grad_clip_norm: float = 0.0
     beta: float = 0.3
@@ -200,6 +201,7 @@ def main(cfg: SoftDPOConfig) -> None:
         epochs=cfg.epochs,
         batch_size=cfg.batch_size,
         lr=cfg.lr,
+        lr_schedule=cfg.lr_schedule,
         optimizer_name=cfg.optimizer_name,
         grad_clip_norm=cfg.grad_clip_norm,
         beta=cfg.beta,
@@ -309,6 +311,16 @@ def _parse_cli_to_config() -> SoftDPOConfig:
     parser.add_argument("--batch-size", "-b", type=int, default=8, help="Batch size for train and validation (default: 8).")
     parser.add_argument("--lr", type=float, default=3e-5, help="Learning rate (default: 3e-5).")
     parser.add_argument(
+        "--lr-schedule",
+        type=str,
+        choices=["linear", "constant"],
+        default="linear",
+        help=(
+            "Learning-rate schedule. linear (default): warmup over max(10, steps//20), "
+            "then linear decay to 0. constant: configured --lr on every step."
+        ),
+    )
+    parser.add_argument(
         "--optimizer",
         type=_optimizer_type,
         default="AdamW",
@@ -411,6 +423,15 @@ def _parse_cli_to_config() -> SoftDPOConfig:
         ),
     )
     parser.add_argument(
+        "--val-entropy-max-prompts",
+        type=int,
+        default=VAL_ENTROPY_MAX_PROMPTS,
+        help=(
+            "Response entropy on val: first N prompts; 0 disables "
+            f"(default {VAL_ENTROPY_MAX_PROMPTS})."
+        ),
+    )
+    parser.add_argument(
         "--probe-margins",
         action="store_true",
         help=(
@@ -451,6 +472,7 @@ def _parse_cli_to_config() -> SoftDPOConfig:
         dataset=args.dataset,
         batch_size=args.batch_size,
         lr=args.lr,
+        lr_schedule=args.lr_schedule,
         optimizer_name=args.optimizer,
         grad_clip_norm=args.grad_clip_norm,
         beta=args.beta,
@@ -462,6 +484,7 @@ def _parse_cli_to_config() -> SoftDPOConfig:
         capability_eval_dir=args.capability_eval_dir,
         capability_ref_cache_path=args.capability_ref_cache_path,
         val_kl_mc_max_prompts=args.val_kl_mc_max_prompts,
+        val_entropy_max_prompts=args.val_entropy_max_prompts,
         resume_start_epoch_1based=args.start_epoch,
         save_epoch_checkpoints=not args.no_epoch_checkpoints,
         probe_margins=args.probe_margins,

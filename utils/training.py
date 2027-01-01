@@ -409,6 +409,7 @@ def _validate_train_dpo_args(
     resume_rewarmup_lr_floor: float,
     grad_clip_norm: float,
     optimizer_name: str,
+    lr_schedule: str,
 ) -> None:
     """Validate train_dpo arguments. Single failure point with clear errors."""
     if mode not in DPO_MODE_CHOICES:
@@ -448,6 +449,10 @@ def _validate_train_dpo_args(
     if optimizer_name.lower() not in OPTIMIZER_CHOICES:
         raise ValueError(
             f"optimizer_name must be one of {OPTIMIZER_CHOICES}, got {optimizer_name!r}"
+        )
+    if lr_schedule not in ("linear", "constant"):
+        raise ValueError(
+            f"lr_schedule must be one of ('linear', 'constant'), got {lr_schedule!r}"
         )
 
 
@@ -835,6 +840,7 @@ def train_dpo(
     epochs: int = 1,
     batch_size: int = 8,
     lr: float = 5e-6,
+    lr_schedule: str = "linear",
     beta: float = 0.2,
     simpo_gamma: float = 1.0,
     alpha: float = 1.0,
@@ -941,6 +947,9 @@ def train_dpo(
     resume_rewarmup_lr_floor: minimum lr fraction at resume (0.0 — ramp from zero over N steps; 0.05 — start at 5%).
     grad_clip_norm: max L2 grad norm. 0 — no clip_grad_norm_ (default).
     optimizer_name: policy optimizer: "AdamW" (default) or "SGD".
+    lr_schedule: "linear" (default) — warmup over max(10, steps//20), then linear
+        decay to 0 at num_training_steps. "constant" — the configured lr on every
+        step (no warmup, no decay). Resume re-warmup still multiplies on top.
     save_epoch_checkpoints: if True (default), write LoRA weights to epochs/epoch_XXX after
         each full epoch. If False, only ``best/`` is saved (on val NLL improvement).
         ``best/`` is written as soon as pairwise val NLL is known, before KL-MC /
@@ -986,6 +995,7 @@ def train_dpo(
         resume_rewarmup_lr_floor=resume_rewarmup_lr_floor,
         grad_clip_norm=grad_clip_norm,
         optimizer_name=optimizer_name,
+        lr_schedule=lr_schedule,
     )
     g0_start = resume_start_epoch_1based - 1
 
@@ -1051,6 +1061,7 @@ def train_dpo(
         "beta": beta,
         "simpo_gamma": simpo_gamma,
         "lr": lr,
+        "lr_schedule": lr_schedule,
         "batch_size": batch_size,
         "epochs": epochs,
         "lambda_min": lambda_min,
@@ -1682,7 +1693,12 @@ def train_dpo(
             f"= {total_actual_steps}; delta(actual-planned)={steps_delta:+d} "
             f"({steps_delta_pct:+.2f}%)"
         )
-        if steps_delta > 0:
+        if lr_schedule == "constant":
+            log_msg(
+                "LR schedule: constant — configured lr on every step "
+                "(no warmup, no decay to zero)."
+            )
+        elif steps_delta > 0:
             log_msg(
                 "Warning: actual steps exceed planned num_training_steps — "
                 f"last {steps_delta} steps run at lr=0 (linear decay already at zero)."
@@ -1716,6 +1732,7 @@ def train_dpo(
             f"lambda_min={lambda_min}, lambda_schedule={lambda_schedule}, lambda_full_epochs={lambda_full_epochs}, "
             f"p_pred_target_temperature={p_pred_target_temperature}, label_noise_prob={_lnp}\n"
             f"optimizer={optimizer_name}, grad_clip_norm={grad_clip_norm}, "
+            f"lr_schedule={lr_schedule}, "
             f"save_epoch_checkpoints={save_epoch_checkpoints}\n"
             f"probe_margins={probe_margins}, probe_size={probe_size}, "
             f"probe_every={probe_every}, probe_seed={probe_seed}"
@@ -1869,9 +1886,12 @@ def train_dpo(
         do_resume_rewarmup = start_global_step > 0 and resume_rewarmup_steps > 0
 
         def _lr_lambda(current_step: int) -> float:
-            # Main schedule: linear warmup to base_warmup_steps, then linear
-            # decay to 0 by num_training_steps — same as get_linear_schedule_with_warmup.
-            if current_step < base_warmup_steps:
+            # linear: warmup to base_warmup_steps, then decay to 0 by
+            # num_training_steps — same as get_linear_schedule_with_warmup.
+            # constant: configured lr on every step.
+            if lr_schedule == "constant":
+                base = 1.0
+            elif current_step < base_warmup_steps:
                 base = current_step / max(1, base_warmup_steps)
             else:
                 progress = (current_step - base_warmup_steps) / max(
