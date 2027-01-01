@@ -47,7 +47,12 @@ checkpoints/
 # Dynamic DPO experiment files. The catch-all `*` rule otherwise hides them.
 !lsc_dpo_steer.py
 !universal_batch_lsc_dpo_8gpu.sh
+!universal_batch_lsc_dpo_wave4a.sh
+!universal_batch_lsc_dpo_wave4b.sh
+!universal_batch_lsc_dpo_wave4a_resume.sh
+!universal_batch_lsc_dpo_wave4b_resume.sh
 !smoke_lsc_dpo.sh
+!smoke_lsc_dpo_active.sh
 !experiments/
 !experiments/lsc_dpo/
 !experiments/lsc_dpo/*

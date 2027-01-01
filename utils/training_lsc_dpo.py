@@ -32,17 +32,33 @@ from utils.losses.dpo_sft import (
     reduce_losses,
 )
 from utils.lsc_dpo_checkpoint import (
-    confirmed_pair_step,
     list_step_checkpoints,
+    read_pair_confirmed,
     replace_lsc_latest,
+    require_free_inodes,
     save_step_checkpoint,
     step_ckpt_dir,
     tokenizer_names,
+    validate_lsc_checkpoint,
+    validated_pair_step,
     write_pair_confirmed,
 )
 from utils.lsc_dpo_controller import LSCController
-from utils.lsc_dpo_ipc import PairBetaChannel, PairIPCError, batch_index_hash, negotiate_pair_run_id
-from utils.lsc_dpo_shadow import ShadowAdamW, current_grads, shadow_diagnostics
+from utils.lsc_dpo_ipc import (
+    PairBetaChannel,
+    PairIPCError,
+    RoleLock,
+    agree_pair_start,
+    batch_index_hash,
+    negotiate_pair_attempt,
+    new_attempt_id,
+)
+from utils.lsc_dpo_shadow import (
+    ShadowAdamW,
+    adamw_adaptive_updates,
+    current_grads,
+    shadow_diagnostics,
+)
 from utils.metrics.val_kl_mc import KL_ESTIMATOR_VERSION
 from utils.training_dpo_sft import (
     _Csv,
@@ -67,12 +83,18 @@ STEP_FIELDS = [
     "global_step",
     "seed",
     "role",
+    "experiment_id",
+    "attempt_id",
+    "batch_hash",
+    "loss_multiplier",
     "beta_prev",
     "beta_t",
     "controller_active",
     "controller_signal",
     "scaled_margin",
     "reference_adjusted_margin",
+    "own_reference_adjusted_margin",
+    "controller_reference_adjusted_margin",
     "gradient_norm",
     "adaptive_update_norm",
     "learning_rate",
@@ -81,6 +103,9 @@ STEP_FIELDS = [
     "total_loss",
     "Q",
     "cosine_uB_uN",
+    "cosine_valid",
+    "comparison_valid",
+    "comparison_invalid_reason",
     "sign_flip_fraction",
     "relative_error",
     "adaptive_update_norm_N",
@@ -94,21 +119,55 @@ STEP_FIELDS = [
     "sqrt_vhat_over_eps_N_p50",
     "sqrt_vhat_over_eps_N_p90",
     "frac_sqrt_vhat_le_eps_N",
+    "quantiles_computed",
+    "git_commit",
+    "train_order_sha256",
     "gpu_memory_gb",
     "elapsed_sec",
 ]
 
+CONFIG_COMPAT_KEYS = (
+    "loss_mode",
+    "role",
+    "beta0",
+    "z_target",
+    "gain",
+    "tau_start",
+    "sft_weight",
+    "max_steps",
+    "seed",
+    "lr",
+    "batch_size",
+    "dataset",
+    "model",
+    "optimizer",
+    "adam_eps",
+    "weight_decay",
+    "grad_clip_norm",
+    "lr_schedule",
+)
 
-def _fixed_split_path() -> str:
+
+def _fixed_split_path(args=None) -> str:
+    override = None if args is None else getattr(args, "fixed_split", None)
+    if override:
+        return os.path.abspath(override)
+    env_path = os.environ.get("LSC_FIXED_SPLIT")
+    if env_path:
+        return os.path.abspath(env_path)
     return os.path.join(REPO_ROOT, "experiments", "dpo_sft_coupling", "fixed_split.json")
 
 
 def _pair_output_dirs(args) -> Dict[str, str]:
     parent = os.path.dirname(os.path.abspath(args.output_dir))
     seed = int(args.seed)
+    batch = int(args.batch_size)
+    lr_tag = "1e6" if abs(float(args.lr) - 1e-6) < 1e-18 else f"{float(args.lr):g}".replace(".", "_")
     return {
-        "B": os.path.join(parent, f"hsteer_4b_batch24_lr1e6_dynamic_dpo_seed_{seed}"),
-        "C": os.path.join(parent, f"hsteer_4b_batch24_lr1e6_dynamic_normalized_dpo_seed_{seed}"),
+        "B": os.path.join(parent, f"hsteer_4b_batch{batch}_lr{lr_tag}_dynamic_dpo_seed_{seed}"),
+        "C": os.path.join(
+            parent, f"hsteer_4b_batch{batch}_lr{lr_tag}_dynamic_normalized_dpo_seed_{seed}"
+        ),
     }
 
 
@@ -116,7 +175,29 @@ def resolve_resume_dir(args) -> Optional[str]:
     if not bool(getattr(args, "resume", False)):
         return None
     dirs = _pair_output_dirs(args)
-    confirmed = confirmed_pair_step(dirs["B"], dirs["C"])
+    experiment_id = str(getattr(args, "experiment_id", None) or args.run_id)
+    confirmed_meta = read_pair_confirmed(args.pair_dir)
+    confirmed = validated_pair_step(
+        dirs["B"],
+        dirs["C"],
+        seed=int(args.seed),
+        experiment_id=experiment_id,
+    )
+    if confirmed_meta is not None:
+        stored = int(confirmed_meta.get("global_step", 0))
+        stored_experiment = str(
+            confirmed_meta.get("experiment_id") or confirmed_meta.get("run_id") or ""
+        )
+        if stored_experiment and stored_experiment != experiment_id:
+            raise RuntimeError(
+                f"confirmed.json experiment_id {stored_experiment!r} != {experiment_id!r}"
+            )
+        if stored > 0 and stored != confirmed:
+            # Prefer the last pair that still validates on both sides.
+            if confirmed <= 0:
+                raise RuntimeError(
+                    f"confirmed.json step {stored} is not an intact pair checkpoint"
+                )
     requested = getattr(args, "resume_step", None)
     step = confirmed if requested is None else int(requested)
     if requested is not None and int(requested) != confirmed:
@@ -128,6 +209,13 @@ def resolve_resume_dir(args) -> Optional[str]:
     path = step_ckpt_dir(os.path.abspath(args.output_dir), step)
     if not os.path.isdir(path):
         raise FileNotFoundError(f"missing confirmed checkpoint {path}")
+    validate_lsc_checkpoint(
+        path,
+        role=args.role,
+        seed=int(args.seed),
+        experiment_id=experiment_id,
+        expected_step=step,
+    )
     return path
 
 
@@ -138,11 +226,71 @@ def _reset_fresh_run_logs(output_dir: str) -> None:
             os.remove(path)
 
 
+def _experiment_id(args) -> str:
+    return str(getattr(args, "experiment_id", None) or args.run_id)
+
+
+def _attempt_id(args) -> str:
+    value = str(getattr(args, "attempt_id", None) or "").strip()
+    if value:
+        return value
+    raise PairIPCError("attempt_id is required; the parent launcher must pass one shared id")
+
+
+def _check_config_compatible(path: str, expected: dict) -> None:
+    if not os.path.isfile(path):
+        return
+    with open(path, encoding="utf-8") as handle:
+        saved = json.load(handle)
+    mismatches = []
+    for key in CONFIG_COMPAT_KEYS:
+        if key not in saved:
+            continue
+        left = saved.get(key)
+        right = expected.get(key)
+        if isinstance(left, float) or isinstance(right, float):
+            if abs(float(left) - float(right)) > 1e-12:
+                mismatches.append(f"{key}: saved={left!r} current={right!r}")
+        elif left != right:
+            mismatches.append(f"{key}: saved={left!r} current={right!r}")
+    saved_experiment = str(saved.get("experiment_id") or saved.get("run_id") or "")
+    current_experiment = str(expected.get("experiment_id") or expected.get("run_id") or "")
+    if saved_experiment and current_experiment and saved_experiment != current_experiment:
+        mismatches.append(
+            f"experiment_id: saved={saved_experiment!r} current={current_experiment!r}"
+        )
+    if mismatches:
+        raise RuntimeError("config.json is incompatible with this launch: " + "; ".join(mismatches))
+
+
+def _rollback_outputs(output_dir: str, start_step: int) -> None:
+    _truncate_step_logs(output_dir, start_step)
+    for name in os.listdir(output_dir):
+        if name.startswith("val_examples_step") and name.endswith(".npz"):
+            try:
+                step = int(name.split("_")[2].replace("step", ""))
+            except (IndexError, ValueError):
+                continue
+            if step > int(start_step):
+                os.remove(os.path.join(output_dir, name))
+    adapters = os.path.join(output_dir, "adapters")
+    if os.path.isdir(adapters):
+        for name in os.listdir(adapters):
+            if not name.startswith("step_"):
+                continue
+            try:
+                step = int(name.split("_", 1)[1])
+            except ValueError:
+                continue
+            if step > int(start_step):
+                path = os.path.join(adapters, name)
+                if os.path.isdir(path):
+                    import shutil
+
+                    shutil.rmtree(path)
+
+
 def train_lsc_dpo(args) -> None:
-    from utils.config import BASE_MODEL_CHOICES
-    from utils.datasets import build_dpo_datasets
-    from utils.models import load_models_and_tokenizer
-    from utils.seed import set_seed
     from utils.training import ensure_output_dir_lock
 
     if args.dataset != "helpsteer3":
@@ -154,34 +302,71 @@ def train_lsc_dpo(args) -> None:
 
     output_dir = os.path.abspath(args.output_dir)
     os.makedirs(output_dir, exist_ok=True)
+    os.makedirs(os.path.abspath(args.pair_dir), exist_ok=True)
     ensure_output_dir_lock(output_dir)
-    resuming = bool(getattr(args, "resume", False))
-    if not resuming:
-        _reset_fresh_run_logs(output_dir)
-    log = _Logger(os.path.join(output_dir, "train.log"))
-    proposed_run_id = str(args.run_id)
-    args.run_id = negotiate_pair_run_id(
-        args.pair_dir,
-        role=args.role,
-        seed=int(args.seed),
-        proposed_run_id=proposed_run_id,
-        resume=resuming,
-    )
-    log(f"pair run_id={args.run_id} proposed={proposed_run_id}")
-    channel = PairBetaChannel(
-        args.pair_dir,
-        role=args.role,
-        seed=int(args.seed),
-        run_id=str(args.run_id),
-        timeout_sec=float(args.ipc_timeout_sec),
-    )
-
+    args.experiment_id = _experiment_id(args)
+    args.attempt_id = _attempt_id(args)
+    args.run_id = args.experiment_id
+    role_lock = RoleLock(args.pair_dir, args.role)
+    role_lock.acquire()
+    channel = None
+    log = None
     try:
+        resuming = bool(getattr(args, "resume", False))
+        negotiate_pair_attempt(
+            args.pair_dir,
+            role=args.role,
+            seed=int(args.seed),
+            experiment_id=args.experiment_id,
+            attempt_id=args.attempt_id,
+            timeout_sec=min(120.0, float(args.ipc_timeout_sec)),
+        )
+        dirs = _pair_output_dirs(args)
+        decision = agree_pair_start(
+            pair_dir=args.pair_dir,
+            role=args.role,
+            seed=int(args.seed),
+            experiment_id=args.experiment_id,
+            attempt_id=args.attempt_id,
+            output_b=dirs["B"],
+            output_c=dirs["C"],
+            resume=resuming,
+            timeout_sec=min(120.0, float(args.ipc_timeout_sec)),
+        )
+        if decision["action"] == "skip":
+            return
+        if not resuming:
+            if os.path.isfile(os.path.join(output_dir, "latest", "trainer_state.pt")):
+                raise RuntimeError(
+                    f"{output_dir} has a checkpoint; relaunch with --resume from the confirmed pair"
+                )
+            _reset_fresh_run_logs(output_dir)
+        log = _Logger(os.path.join(output_dir, "train.log"))
+        log(
+            f"pair experiment_id={args.experiment_id} attempt_id={args.attempt_id} "
+            f"resume={resuming}"
+        )
+        channel = PairBetaChannel(
+            args.pair_dir,
+            role=args.role,
+            seed=int(args.seed),
+            experiment_id=str(args.experiment_id),
+            attempt_id=str(args.attempt_id),
+            timeout_sec=float(args.ipc_timeout_sec),
+        )
         _train_lsc_dpo_inner(args, output_dir, log, channel)
     except Exception as exc:
-        channel.publish_error(f"{type(exc).__name__}: {exc}")
-        log(f"Run status: FAIL {type(exc).__name__}: {exc}")
+        if channel is not None:
+            try:
+                channel.publish_error(f"{type(exc).__name__}: {exc}")
+            except Exception as publish_exc:
+                if log is not None:
+                    log(f"failed to publish pair error: {type(publish_exc).__name__}: {publish_exc}")
+        if log is not None:
+            log(f"Run status: FAIL {type(exc).__name__}: {exc}")
         raise
+    finally:
+        role_lock.release()
 
 
 def _train_lsc_dpo_inner(args, output_dir: str, log, channel: PairBetaChannel) -> None:
@@ -189,8 +374,6 @@ def _train_lsc_dpo_inner(args, output_dir: str, log, channel: PairBetaChannel) -
     from utils.datasets import build_dpo_datasets
     from utils.models import load_models_and_tokenizer
     from utils.seed import set_seed
-    from utils.training_dpo_sft import _truncate_step_logs as truncate_logs
-
     load_from = resolve_resume_dir(args)
     resuming = load_from is not None
     set_seed(int(args.seed))
@@ -267,7 +450,7 @@ def _train_lsc_dpo_inner(args, output_dir: str, log, channel: PairBetaChannel) -
         log(f"Resumed at global_step={start_step} from {load_from}")
 
     splits = ensure_fixed_splits(
-        _fixed_split_path(),
+        _fixed_split_path(args),
         n_train=len(train_ds),
         n_val=len(val_ds),
         batch_size=int(args.batch_size),
@@ -278,7 +461,9 @@ def _train_lsc_dpo_inner(args, output_dir: str, log, channel: PairBetaChannel) -
     config = {
         "loss_mode": args.loss_mode,
         "role": args.role,
-        "run_id": str(args.run_id),
+        "run_id": str(args.experiment_id),
+        "experiment_id": str(args.experiment_id),
+        "attempt_id": str(args.attempt_id),
         "beta": float(args.beta0),
         "beta0": float(args.beta0),
         "z_target": float(args.z_target),
@@ -309,19 +494,21 @@ def _train_lsc_dpo_inner(args, output_dir: str, log, channel: PairBetaChannel) -
         "first_step_lr_is_zero": True,
         "lora": lora,
         "use_chat_template": bool(USE_CHAT_TEMPLATE),
-        "fixed_split": _fixed_split_path(),
+        "fixed_split": _fixed_split_path(args),
         "git_commit": _git_commit(),
         "train_order_sha256": _sha256_json(order),
         "val_subset_sha256": _sha256_json(splits["val_subset"]),
         "pair_dir": os.path.abspath(args.pair_dir),
         "output_dir": output_dir,
     }
-    save_json(os.path.join(output_dir, "config.json"), config)
+    config_path = os.path.join(output_dir, "config.json")
+    _check_config_compatible(config_path, config)
+    if not os.path.isfile(config_path) or not resuming:
+        save_json(config_path, config)
     log("config " + json.dumps(config, sort_keys=True))
 
     if resuming:
-        truncate_logs(output_dir, start_step)
-        _truncate_lsc_logs(output_dir, start_step)
+        _rollback_outputs(output_dir, start_step)
 
     step_csv = _Csv(os.path.join(output_dir, "train_steps.csv"), STEP_FIELDS)
     val_csv = _Csv(
@@ -612,6 +799,7 @@ def _train_lsc_dpo_inner(args, output_dir: str, log, channel: PairBetaChannel) -
         next_write = estimate_next_write_bytes(latest_bytes, adapter_guess, concurrent_writers=8)
         log(format_disk(disk_snapshot(output_dir), next_write))
         require_free_space(output_dir, float(getattr(args, "min_free_disk_gb", 8.0)), next_write)
+        require_free_inodes(output_dir, int(getattr(args, "min_free_inodes", 128)))
 
         def _write(tmp_dir: str) -> None:
             policy.save_pretrained(tmp_dir)
@@ -623,8 +811,16 @@ def _train_lsc_dpo_inner(args, output_dir: str, log, channel: PairBetaChannel) -
                 "controller": controller.state_dict(),
                 "role": args.role,
                 "seed": int(args.seed),
-                "run_id": str(args.run_id),
+                "run_id": str(args.experiment_id),
+                "experiment_id": str(args.experiment_id),
+                "attempt_id": str(args.attempt_id),
                 "train_order_sha256": config["train_order_sha256"],
+                "model": config["model"],
+                "optimizer": config["optimizer"],
+                "adam_eps": config["adam_eps"],
+                "weight_decay": config["weight_decay"],
+                "lr": config["lr"],
+                "batch_size": config["batch_size"],
             }
             _save_rng(os.path.join(tmp_dir, "trainer_state.pt"), payload)
             if args.role == "B":
@@ -644,10 +840,24 @@ def _train_lsc_dpo_inner(args, output_dir: str, log, channel: PairBetaChannel) -
         channel.publish_checkpoint(step)
         channel.wait_partner_checkpoint(step)
         dirs = _pair_output_dirs(args)
-        confirmed = confirmed_pair_step(dirs["B"], dirs["C"])
-        if confirmed == int(step):
-            write_pair_confirmed(args.pair_dir, confirmed, str(args.run_id), int(args.seed))
+        confirmed = validated_pair_step(
+            dirs["B"],
+            dirs["C"],
+            seed=int(args.seed),
+            experiment_id=str(args.experiment_id),
+            train_order_sha256=config["train_order_sha256"],
+        )
+        if confirmed == int(step) and args.role == "B":
+            write_pair_confirmed(
+                args.pair_dir,
+                confirmed,
+                str(args.experiment_id),
+                int(args.seed),
+                attempt_id=str(args.attempt_id),
+            )
             log(f"[step {step}] pair confirmed checkpoint")
+        elif confirmed == int(step):
+            log(f"[step {step}] pair checkpoints validated; B writes confirmed.json")
         log(f"[step {step}] checkpoint {latest}")
         adapter_steps = parse_step_list(getattr(args, "save_adapter_steps", "200,300,500"))
         if int(step) in adapter_steps:
@@ -669,13 +879,14 @@ def _train_lsc_dpo_inner(args, output_dir: str, log, channel: PairBetaChannel) -
     log(
         f"train_lsc_dpo start role={args.role} mode={args.loss_mode} "
         f"beta0={args.beta0} max_steps={args.max_steps} from_step={global_step} "
-        f"run_id={args.run_id}"
+        f"experiment_id={args.experiment_id} attempt_id={args.attempt_id}"
     )
     require_free_space(
         output_dir,
         float(getattr(args, "min_free_disk_gb", 8.0)),
         estimate_next_write_bytes(0, 140 * 1024 * 1024, concurrent_writers=8),
     )
+    require_free_inodes(output_dir, int(getattr(args, "min_free_inodes", 128)))
     if global_step == 0:
         validate(0)
 
@@ -730,43 +941,64 @@ def _train_lsc_dpo_inner(args, output_dir: str, log, channel: PairBetaChannel) -
         lr_used = float(optimizer.param_groups[0]["lr"])
         grads = current_grads(params)
         diag = {}
+        diag_every = int(getattr(args, "diag_every", 1) or 0)
+        shadow_diag = bool(getattr(args, "shadow_diag", True))
+        compute_quantiles = shadow_diag and diag_every > 0 and (train_step % diag_every == 0)
         if args.role == "B":
-            diag = shadow_diagnostics(
-                params=params,
-                optimizer=optimizer,
-                shadow=shadow,
-                grads=grads,
-                beta0=float(args.beta0),
-                beta_t=beta_t,
-                lr=lr_used,
-            )
-            adaptive_norm = float(diag["adaptive_update_norm_B"])
+            scale = float(args.beta0) / float(beta_t)
+            shadow.update_moments(grads, scale=scale)
+            if shadow_diag:
+                diag = shadow_diagnostics(
+                    params=params,
+                    optimizer=optimizer,
+                    shadow=shadow,
+                    grads=grads,
+                    beta0=float(args.beta0),
+                    beta_t=beta_t,
+                    lr=lr_used,
+                    compute_quantiles=compute_quantiles,
+                    update_shadow=False,
+                )
+                adaptive_norm = float(diag["adaptive_update_norm_B"])
+            else:
+                adaptive_norm = math_norm_updates(
+                    adamw_adaptive_updates(params, grads, optimizer, lr=lr_used)
+                )
         else:
-            from utils.lsc_dpo_shadow import adaptive_update_from_optimizer
-            from utils.dpo_sft_grads import l2_norm
+            from utils.dpo_sft_grads import grad_list_norm as _unused  # noqa: F401
 
-            adaptive_norm = l2_norm(
-                adaptive_update_from_optimizer(params, grads, optimizer, lr=lr_used)
+            adaptive_norm = math_norm_updates(
+                adamw_adaptive_updates(params, grads, optimizer, lr=lr_used)
             )
         optimizer.step()
         scheduler.step()
         global_step = train_step
+        own_margin = float(parts["delta"].detach().mean())
+        loss_multiplier = 1.0 if args.role == "B" else float(args.beta0) / float(beta_t)
         row = {
             "global_step": global_step,
             "seed": int(args.seed),
             "role": args.role,
+            "experiment_id": str(args.experiment_id),
+            "attempt_id": str(args.attempt_id),
+            "batch_hash": digest,
+            "loss_multiplier": loss_multiplier,
             "beta_prev": ctrl["beta_prev"],
             "beta_t": ctrl["beta_t"],
             "controller_active": int(bool(ctrl["controller_active"])),
             "controller_signal": ctrl["controller_signal"],
             "scaled_margin": ctrl["scaled_margin"],
-            "reference_adjusted_margin": float(parts["delta"].detach().mean()),
+            "reference_adjusted_margin": own_margin,
+            "own_reference_adjusted_margin": own_margin,
+            "controller_reference_adjusted_margin": float(ctrl["reference_adjusted_margin"]),
             "gradient_norm": preclip,
             "adaptive_update_norm": adaptive_norm,
             "learning_rate": lr_used,
             "standard_dpo_loss": float(parts["dpo_mean"].detach()),
             "centered_normalized_dpo_loss": float(parts["centered_normalized_dpo"].detach()),
             "total_loss": float(loss.detach()),
+            "git_commit": config["git_commit"],
+            "train_order_sha256": config["train_order_sha256"],
             "gpu_memory_gb": _gpu_gb(),
             "elapsed_sec": elapsed(),
         }
@@ -784,6 +1016,9 @@ def _train_lsc_dpo_inner(args, output_dir: str, log, channel: PairBetaChannel) -
         save_every = int(getattr(args, "save_every", 50))
         if global_step % save_every == 0 or global_step == int(args.max_steps):
             save_checkpoint(global_step)
+        fail_after = os.environ.get("LSC_FAIL_AFTER_STEP")
+        if fail_after and int(fail_after) == int(global_step) and args.role == "B":
+            raise RuntimeError(f"injected failure after step {global_step}")
 
     log("Run status: SUCCESS")
     log(f"Run duration: {elapsed() / 3600.0:.2f}h")
@@ -792,5 +1027,11 @@ def _train_lsc_dpo_inner(args, output_dir: str, log, channel: PairBetaChannel) -
     val_csv.close()
 
 
-def _truncate_lsc_logs(output_dir: str, start_step: int) -> None:
-    _truncate_step_logs(output_dir, start_step)
+def math_norm_updates(parts: Sequence[torch.Tensor]) -> float:
+    from utils.dpo_sft_grads import _flat_view, _fp64_sum_squares
+    import math as _math
+
+    total = 0.0
+    for piece in parts:
+        total += _fp64_sum_squares(_flat_view(piece))
+    return _math.sqrt(total)

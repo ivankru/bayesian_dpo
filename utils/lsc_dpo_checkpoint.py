@@ -5,6 +5,7 @@ from __future__ import annotations
 import json
 import os
 import shutil
+import uuid
 from typing import Iterable, List, Optional
 
 import torch
@@ -19,6 +20,25 @@ REQUIRED_LSC_LATEST = (
 )
 
 
+def _unique_tmp(path: str) -> str:
+    return f"{path}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
+
+
+def _load_adapter(directory: str) -> None:
+    path = os.path.join(directory, "adapter_model.safetensors")
+    try:
+        from safetensors.torch import load_file
+
+        tensors = load_file(path)
+        if not tensors:
+            raise RuntimeError(f"empty adapter in {directory}")
+        return
+    except Exception:
+        blob = torch.load(path, map_location="cpu", weights_only=False)
+        if blob is None:
+            raise RuntimeError(f"unreadable adapter in {directory}")
+
+
 def lsc_latest_is_readable(directory: str, *, require_shadow: bool = False) -> bool:
     names = list(REQUIRED_LSC_LATEST)
     if require_shadow:
@@ -28,6 +48,7 @@ def lsc_latest_is_readable(directory: str, *, require_shadow: bool = False) -> b
         if not os.path.isfile(path) or os.path.getsize(path) <= 0:
             return False
     try:
+        _load_adapter(directory)
         torch.load(os.path.join(directory, "trainer_state.pt"), map_location="cpu", weights_only=False)
         torch.load(os.path.join(directory, "optimizer.pt"), map_location="cpu", weights_only=False)
         if require_shadow:
@@ -37,12 +58,61 @@ def lsc_latest_is_readable(directory: str, *, require_shadow: bool = False) -> b
     return True
 
 
+def validate_lsc_checkpoint(
+    directory: str,
+    *,
+    role: str,
+    seed: int,
+    experiment_id: str,
+    expected_step: Optional[int] = None,
+    train_order_sha256: Optional[str] = None,
+    require_shadow: Optional[bool] = None,
+) -> dict:
+    """Read one checkpoint and check identity, optimizer, scheduler, and controller."""
+    role = str(role).upper()
+    need_shadow = bool(role == "B" if require_shadow is None else require_shadow)
+    if not lsc_latest_is_readable(directory, require_shadow=need_shadow):
+        raise RuntimeError(f"unreadable LSC checkpoint in {directory}")
+    blob = torch.load(os.path.join(directory, "trainer_state.pt"), map_location="cpu", weights_only=False)
+    optimizer = torch.load(os.path.join(directory, "optimizer.pt"), map_location="cpu", weights_only=False)
+    if str(blob.get("role", "")).upper() != role:
+        raise RuntimeError(f"{directory} role {blob.get('role')!r} != {role}")
+    if int(blob.get("seed", -1)) != int(seed):
+        raise RuntimeError(f"{directory} seed {blob.get('seed')!r} != {seed}")
+    stored_experiment = str(blob.get("experiment_id") or blob.get("run_id") or "")
+    if stored_experiment != str(experiment_id):
+        raise RuntimeError(
+            f"{directory} experiment_id {stored_experiment!r} != {experiment_id!r}"
+        )
+    step = int(blob.get("global_step", -1))
+    if expected_step is not None and step != int(expected_step):
+        raise RuntimeError(f"{directory} global_step {step} != {expected_step}")
+    if train_order_sha256 is not None and blob.get("train_order_sha256") != train_order_sha256:
+        raise RuntimeError(f"{directory} train_order hash mismatch")
+    if "scheduler" not in blob or "controller" not in blob:
+        raise RuntimeError(f"{directory} is missing scheduler or controller state")
+    if not isinstance(optimizer, dict) or "state" not in optimizer:
+        raise RuntimeError(f"{directory} optimizer state is incomplete")
+    if need_shadow:
+        shadow = torch.load(
+            os.path.join(directory, "shadow_adam.pt"), map_location="cpu", weights_only=False
+        )
+        if "exp_avg" not in shadow or "exp_avg_sq" not in shadow:
+            raise RuntimeError(f"{directory} shadow AdamW state is incomplete")
+        blob["shadow"] = shadow
+    controller = blob["controller"]
+    for key in ("beta0", "beta_prev", "z_target", "gain", "tau_start", "active"):
+        if key not in controller:
+            raise RuntimeError(f"{directory} controller is missing {key}")
+    blob["optimizer"] = optimizer
+    blob["directory"] = directory
+    return blob
+
+
 def replace_lsc_latest(output_dir: str, write_fn, *, require_shadow: bool = False) -> str:
     latest = os.path.join(output_dir, "latest")
-    tmp = os.path.join(output_dir, "latest.tmp")
+    tmp = _unique_tmp(os.path.join(output_dir, "latest"))
     prev = os.path.join(output_dir, "latest.prev")
-    if os.path.isdir(tmp):
-        shutil.rmtree(tmp)
     os.makedirs(tmp, exist_ok=True)
     try:
         write_fn(tmp)
@@ -68,15 +138,51 @@ def step_ckpt_dir(output_dir: str, step: int) -> str:
     return os.path.join(output_dir, "ckpt", f"step_{int(step):06d}")
 
 
+def _snapshot_latest(latest_dir: str, dest_dir: str) -> None:
+    """Keep an immutable step snapshot. Hardlinks avoid a second inode/block copy."""
+    os.makedirs(dest_dir, exist_ok=True)
+    for name in os.listdir(latest_dir):
+        src = os.path.join(latest_dir, name)
+        dst = os.path.join(dest_dir, name)
+        if os.path.isdir(src) and not os.path.islink(src):
+            shutil.copytree(src, dst)
+            continue
+        try:
+            os.link(src, dst)
+        except OSError:
+            shutil.copy2(src, dst)
+
+
+def free_inode_count(path: str) -> int:
+    probe = os.path.abspath(path)
+    while probe and not os.path.exists(probe):
+        parent = os.path.dirname(probe)
+        if parent == probe:
+            break
+        probe = parent
+    stats = os.statvfs(probe or ".")
+    return int(stats.f_favail)
+
+
+def require_free_inodes(path: str, minimum: int = 128) -> int:
+    free = free_inode_count(path)
+    if free < int(minimum):
+        raise OSError(f"not enough free inodes for the next checkpoint: free={free} need={int(minimum)}")
+    return free
+
+
 def save_step_checkpoint(output_dir: str, step: int, latest_dir: str, keep_last: int = 2) -> str:
     dest = step_ckpt_dir(output_dir, step)
-    tmp = dest + ".tmp"
-    if os.path.isdir(tmp):
-        shutil.rmtree(tmp)
-    shutil.copytree(latest_dir, tmp)
-    if os.path.isdir(dest):
-        shutil.rmtree(dest)
-    os.replace(tmp, dest)
+    tmp = _unique_tmp(dest)
+    try:
+        _snapshot_latest(latest_dir, tmp)
+        if os.path.isdir(dest):
+            shutil.rmtree(dest)
+        os.replace(tmp, dest)
+    except Exception:
+        if os.path.isdir(tmp):
+            shutil.rmtree(tmp, ignore_errors=True)
+        raise
     prune_step_checkpoints(output_dir, keep_last=keep_last)
     return dest
 
@@ -110,14 +216,79 @@ def confirmed_pair_step(dir_b: str, dir_c: str) -> int:
     return max(common) if common else 0
 
 
-def write_pair_confirmed(pair_dir: str, step: int, run_id: str, seed: int) -> None:
+def validated_pair_step(
+    dir_b: str,
+    dir_c: str,
+    *,
+    seed: int,
+    experiment_id: str,
+    train_order_sha256: Optional[str] = None,
+) -> int:
+    """Highest step whose B and C checkpoints both validate. Names alone are not enough."""
+    common = sorted(set(list_step_checkpoints(dir_b)) & set(list_step_checkpoints(dir_c)), reverse=True)
+    errors = []
+    for step in common:
+        try:
+            blob_b = validate_lsc_checkpoint(
+                step_ckpt_dir(dir_b, step),
+                role="B",
+                seed=seed,
+                experiment_id=experiment_id,
+                expected_step=step,
+                train_order_sha256=train_order_sha256,
+            )
+            blob_c = validate_lsc_checkpoint(
+                step_ckpt_dir(dir_c, step),
+                role="C",
+                seed=seed,
+                experiment_id=experiment_id,
+                expected_step=step,
+                train_order_sha256=train_order_sha256,
+            )
+            if blob_b.get("train_order_sha256") != blob_c.get("train_order_sha256"):
+                raise RuntimeError(f"pair step {step} train_order hashes differ")
+            ctrl_b = blob_b["controller"]
+            ctrl_c = blob_c["controller"]
+            if abs(float(ctrl_b["beta_prev"]) - float(ctrl_c["beta_prev"])) > 1e-12:
+                raise RuntimeError(f"pair step {step} controller beta differs")
+            return int(step)
+        except Exception as exc:
+            errors.append(f"step {step}: {exc}")
+            continue
+    if common and errors:
+        raise RuntimeError(
+            "no intact mutually confirmed pair checkpoint: " + "; ".join(errors)
+        )
+    return 0
+
+
+def write_pair_confirmed(
+    pair_dir: str,
+    step: int,
+    experiment_id: str,
+    seed: int,
+    *,
+    attempt_id: Optional[str] = None,
+) -> None:
     os.makedirs(pair_dir, exist_ok=True)
     path = os.path.join(pair_dir, "confirmed.json")
-    tmp = path + ".tmp"
-    payload = {"global_step": int(step), "run_id": str(run_id), "seed": int(seed)}
+    prev = os.path.join(pair_dir, "confirmed.prev.json")
+    if os.path.isfile(path):
+        shutil.copy2(path, prev)
+    tmp = _unique_tmp(path)
+    payload = {
+        "global_step": int(step),
+        "experiment_id": str(experiment_id),
+        "run_id": str(experiment_id),
+        "seed": int(seed),
+        "attempt_id": None if attempt_id is None else str(attempt_id),
+        "writer": "B",
+    }
     with open(tmp, "w", encoding="utf-8") as handle:
         json.dump(payload, handle, indent=2)
         handle.write("\n")
+        handle.flush()
+        os.fsync(handle.fileno())
     os.replace(tmp, path)
 
 
@@ -149,10 +320,14 @@ __all__ = [
     "list_step_checkpoints",
     "lsc_latest_is_readable",
     "read_pair_confirmed",
+    "free_inode_count",
     "replace_latest",
     "replace_lsc_latest",
+    "require_free_inodes",
     "save_adapter_snapshot",
     "save_step_checkpoint",
     "step_ckpt_dir",
+    "validate_lsc_checkpoint",
+    "validated_pair_step",
     "write_pair_confirmed",
 ]

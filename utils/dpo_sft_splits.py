@@ -6,8 +6,10 @@ Calibration and diagnostics use a different seed and are stored on disk.
 """
 from __future__ import annotations
 
+import fcntl
 import json
 import os
+import uuid
 from typing import List, Sequence
 
 import torch
@@ -51,10 +53,12 @@ def validation_indices(n_val: int, n_subset: int, seed: int = VAL_SPLIT_SEED) ->
 
 def save_json(path: str, payload: dict) -> None:
     os.makedirs(os.path.dirname(path), exist_ok=True)
-    tmp = path + ".tmp"
+    tmp = f"{path}.{os.getpid()}.{uuid.uuid4().hex}.tmp"
     with open(tmp, "w", encoding="utf-8") as handle:
         json.dump(payload, handle, indent=2)
         handle.write("\n")
+        handle.flush()
+        os.fsync(handle.fileno())
     os.replace(tmp, path)
 
 
@@ -86,32 +90,43 @@ def ensure_fixed_splits(
     kl_prompts: int = 128,
 ) -> dict:
     """Create the shared split file if needed. Recompute if the dataset size changed."""
-    payload = None
-    if os.path.isfile(path):
-        payload = load_json(path)
-        if (
-            payload.get("n_train") != int(n_train)
-            or payload.get("n_val") != int(n_val)
-            or payload.get("batch_size") != int(batch_size)
-        ):
-            payload = None
-    if payload is None:
-        batches = calibration_batches(
-            n_train, batch_size=batch_size, n_batches=n_calib_batches
-        )
-        val_idx = validation_indices(n_val, val_subset)
-        payload = {
-            "calibration_seed": CALIBRATION_SEED,
-            "val_split_seed": VAL_SPLIT_SEED,
-            "n_train": int(n_train),
-            "n_val": int(n_val),
-            "batch_size": int(batch_size),
-            "train_batches": batches,
-            "val_subset": val_idx,
-            "kl_prompts": val_idx[: int(kl_prompts)],
-        }
-        save_json(path, payload)
-    return payload
+    os.makedirs(os.path.dirname(path) or ".", exist_ok=True)
+    lock_path = path + ".lock"
+    fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o644)
+    try:
+        fcntl.flock(fd, fcntl.LOCK_EX)
+        payload = None
+        if os.path.isfile(path):
+            payload = load_json(path)
+            if (
+                payload.get("n_train") != int(n_train)
+                or payload.get("n_val") != int(n_val)
+                or payload.get("batch_size") != int(batch_size)
+            ):
+                payload = None
+        if payload is None:
+            batches = calibration_batches(
+                n_train, batch_size=batch_size, n_batches=n_calib_batches
+            )
+            val_idx = validation_indices(n_val, val_subset)
+            payload = {
+                "calibration_seed": CALIBRATION_SEED,
+                "val_split_seed": VAL_SPLIT_SEED,
+                "n_train": int(n_train),
+                "n_val": int(n_val),
+                "batch_size": int(batch_size),
+                "train_batches": batches,
+                "val_subset": val_idx,
+                "kl_prompts": val_idx[: int(kl_prompts)],
+            }
+            save_json(path, payload)
+        return payload
+    finally:
+        try:
+            fcntl.flock(fd, fcntl.LOCK_UN)
+        except OSError:
+            pass
+        os.close(fd)
 
 
 def rows_to_batch(dataset, indices: Sequence[int]) -> dict:

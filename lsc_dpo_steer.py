@@ -29,7 +29,10 @@ def parse_args(argv=None):
     parser.add_argument("--role", required=True, choices=ROLES)
     parser.add_argument("--seed", type=int, required=True)
     parser.add_argument("--run-id", required=True)
+    parser.add_argument("--experiment-id", default=None)
+    parser.add_argument("--attempt-id", default=None)
     parser.add_argument("--pair-dir", default=None)
+    parser.add_argument("--fixed-split", default=None)
     parser.add_argument("--output-dir", default=None)
     parser.add_argument("--output-root", default=REPO_ROOT)
     parser.add_argument("--print-output-dir", action="store_true")
@@ -61,6 +64,9 @@ def parse_args(argv=None):
     parser.add_argument("--ipc-timeout-sec", type=float, default=7200.0)
     parser.add_argument("--allow-cpu", action="store_true")
     parser.add_argument("--max-val-pairs", type=int, default=0)
+    parser.add_argument("--diag-every", type=int, default=1)
+    parser.add_argument("--shadow-diag", dest="shadow_diag", action="store_true", default=True)
+    parser.add_argument("--no-shadow-diag", dest="shadow_diag", action="store_false")
     args = parser.parse_args(argv)
     args.role = str(args.role).upper()
     if args.beta0 <= 0:
@@ -73,6 +79,8 @@ def parse_args(argv=None):
         args.pair_dir = default_pair_dir(args.output_root, args.seed)
     args.loss_mode = LOSS_MODES[args.role]
     args.beta = float(args.beta0)
+    if not args.experiment_id:
+        args.experiment_id = args.run_id
     return args
 
 
