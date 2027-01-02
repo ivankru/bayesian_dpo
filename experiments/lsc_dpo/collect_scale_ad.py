@@ -130,6 +130,11 @@ def _check_ad_run(path: str, *, role: str, seed: int, errors: List[str]) -> Opti
     expected_mode = "static_dpo" if role == "A" else "scale_only_dpo"
     if cfg.get("role") != role:
         errors.append(f"{path} role={cfg.get('role')!r} expected {role}")
+    if "protocol" not in cfg or not cfg.get("protocol"):
+        errors.append(f"{path} missing required config field protocol")
+    saved_mode = (cfg.get("determinism") or {}).get("determinism_mode") or cfg.get("determinism_mode")
+    if not saved_mode:
+        errors.append(f"{path} missing required config field determinism_mode")
     if cfg.get("loss_mode") != expected_mode:
         errors.append(f"{path} loss_mode={cfg.get('loss_mode')!r} expected {expected_mode}")
     if int(cfg.get("seed", -1)) != int(seed):
@@ -171,13 +176,51 @@ def inspect_ad_pair(root: str, seed: int) -> Tuple[dict, List[str]]:
     pre = {key: [] for key in ("margin", "dpo", "grad")}
     viol = {key: [] for key in ("margin", "dpo", "grad")}
     if left and right:
+        proto_a = left["config"].get("protocol")
+        proto_d = right["config"].get("protocol")
+        mode_a = (left["config"].get("determinism") or {}).get("determinism_mode") or left["config"].get("determinism_mode")
+        mode_d = (right["config"].get("determinism") or {}).get("determinism_mode") or right["config"].get("determinism_mode")
+        if not proto_a or not proto_d:
+            errors.append(f"seed {seed} protocol missing on A or D")
+        elif proto_a != proto_d:
+            errors.append(f"seed {seed} protocol mismatch A={proto_a} D={proto_d}")
+        if not mode_a or not mode_d:
+            errors.append(f"seed {seed} determinism_mode missing on A or D")
+        elif mode_a != mode_d:
+            errors.append(f"seed {seed} determinism_mode mismatch A={mode_a} D={mode_d}")
         for step in range(1, 501):
             row_a = left["steps"].get(step)
             row_d = right["steps"].get(step)
             if row_a is None or row_d is None:
                 continue
-            if row_a.get("batch_hash") != row_d.get("batch_hash"):
+            if not row_a.get("batch_hash") or not row_d.get("batch_hash"):
+                errors.append(f"seed {seed} step {step} A/D batch_hash missing")
+            elif row_a.get("batch_hash") != row_d.get("batch_hash"):
                 errors.append(f"seed {seed} step {step} A/D batch_hash mismatch")
+            if not row_a.get("rng_sha256") or not row_d.get("rng_sha256"):
+                errors.append(f"seed {seed} step {step} A/D rng_sha256 missing")
+            elif row_a.get("rng_sha256") != row_d.get("rng_sha256"):
+                errors.append(f"seed {seed} step {step} A/D rng_sha256 mismatch")
+            beta_a = _finite(row_a.get("beta_replay"))
+            beta_d = _finite(row_d.get("beta_replay"))
+            if beta_a is None or beta_d is None:
+                errors.append(f"seed {seed} step {step} A/D beta_replay missing")
+            elif abs(beta_a - beta_d) > 1e-15:
+                errors.append(f"seed {seed} step {step} A/D beta_replay mismatch")
+            inside_a = _finite(row_a.get("beta_inside"))
+            inside_d = _finite(row_d.get("beta_inside"))
+            if inside_a is None or inside_d is None:
+                errors.append(f"seed {seed} step {step} A/D beta_inside missing")
+            elif abs(inside_a - 0.1) > 1e-15 or abs(inside_d - 0.1) > 1e-15:
+                errors.append(f"seed {seed} step {step} A/D beta_inside is not beta0")
+            mult_a = _finite(row_a.get("loss_multiplier"))
+            mult_d = _finite(row_d.get("loss_multiplier"))
+            if mult_a is None or abs(mult_a - 1.0) > 1e-12:
+                errors.append(f"seed {seed} step {step} A loss_multiplier is not 1")
+            if beta_d is not None:
+                expect_d = beta_d / 0.1
+                if mult_d is None or abs(mult_d - expect_d) > 1e-12:
+                    errors.append(f"seed {seed} step {step} D loss_multiplier={mult_d} expected {expect_d}")
             lr_a = _finite(row_a.get("learning_rate"))
             lr_d = _finite(row_d.get("learning_rate"))
             if lr_a is None or lr_d is None or abs(lr_a - lr_d) > 1e-18:
@@ -185,6 +228,12 @@ def inspect_ad_pair(root: str, seed: int) -> Tuple[dict, List[str]]:
             active = int(float(row_a.get("controller_active", 0) or 0))
             if first_activation is None and active:
                 first_activation = step
+                margin_a = _finite(row_a.get("own_reference_adjusted_margin"))
+                margin_d = _finite(row_d.get("own_reference_adjusted_margin"))
+                if margin_a is None or margin_d is None:
+                    errors.append(f"seed {seed} step {step} first-active margin missing")
+                elif not _close(margin_a, margin_d):
+                    errors.append(f"seed {seed} step {step} first-active margin mismatch")
             if first_activation is None:
                 for key, field in (
                     ("margin", "own_reference_adjusted_margin"),

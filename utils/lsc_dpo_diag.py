@@ -164,6 +164,10 @@ def git_provenance(repo_root: str = REPO_ROOT) -> dict:
     files = {
         "trainer": file_sha256(os.path.join(repo_root, "utils", "training_lsc_scale.py")),
         "trainer_bc": file_sha256(os.path.join(repo_root, "utils", "training_lsc_dpo.py")),
+        "trainer_abcd": file_sha256(os.path.join(repo_root, "utils", "training_lsc_abcd.py")),
+        "group_ipc": file_sha256(os.path.join(repo_root, "utils", "lsc_dpo_group_ipc.py")),
+        "abcd_loss": file_sha256(os.path.join(repo_root, "utils", "lsc_abcd_loss.py")),
+        "abcd_steer": file_sha256(os.path.join(repo_root, "lsc_abcd_steer.py")),
         "loss": file_sha256(os.path.join(repo_root, "utils", "losses", "dpo_sft.py")),
         "models": file_sha256(os.path.join(repo_root, "utils", "models.py")),
         "datasets": file_sha256(os.path.join(repo_root, "utils", "datasets", "helpsteer_hard.py")),
@@ -194,7 +198,7 @@ def git_provenance(repo_root: str = REPO_ROOT) -> dict:
     }
 
 
-def apply_determinism(mode: str, seed: int) -> dict:
+def apply_determinism(mode: str, seed: int, protocol: Optional[str] = None) -> dict:
     """legacy keeps historical seed.py defaults. strict fails on unsupported ops."""
     mode = str(mode or "legacy").lower()
     if mode not in ("legacy", "strict"):
@@ -229,7 +233,7 @@ def apply_determinism(mode: str, seed: int) -> dict:
         ) from exc
     return {
         "determinism_mode": "strict",
-        "protocol": "lsc_scale_ad_strict",
+        "protocol": protocol or "lsc_scale_ad_strict",
         "cublas_workspace_config": os.environ.get("CUBLAS_WORKSPACE_CONFIG"),
         "deterministic_algorithms": True,
         "cudnn_benchmark": False,

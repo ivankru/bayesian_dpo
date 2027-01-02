@@ -79,3 +79,37 @@ python experiments/lsc_dpo/collect_results.py --diagnostic
 
 Dry-run: `DRY_RUN=1 bash /home/jovyan/kruzhilov/universal_batch_lsc_scale_ad_8gpu.sh`.
 A/D smoke keeps `--max-steps 500` and `--stop-after-steps 4`, so warmup stays on the 500-step horizon. Scale becomes 3 at step 3, where the learning rate is already nonzero.
+
+# A/B/C/D dynamic beta, protocol `lsc_abcd_strict_v1`
+
+Four independent models share initialization, batches, LR, AdamW, dropout, and one live beta sequence from role B. They do not share weights, gradients, moments, or optimizer state.
+
+- A: `L(beta0)`
+- B: `L(beta_t)` and the only live `LSCController`
+- C: `(beta0/beta_t) * (L(beta_t) - log 2)`
+- D: `(beta_t/beta0) * L(beta0)` with `beta0` always inside softplus
+
+Main runs use strict determinism, `tau_start=0.45`, and no historical replay CSV. Results go to `checkpoints/hsteer/4b/lsc_abcd_strict_v1/<experiment_id>/seed_<seed>/{A,B,C,D,ipc,confirmed.json}`. Smoke trees stay separate. Old `lsc_dpo_v1`, `lsc_scale_ad_v1`, and `dpo_sft_coupling_v2` directories are not rewritten.
+
+```bash
+# notebook scripts, no required arguments
+bash /home/jovyan/kruzhilov/smoke_lsc_abcd_strict.sh
+bash /home/jovyan/kruzhilov/smoke_lsc_abcd_online_strict.sh
+bash /home/jovyan/kruzhilov/universal_batch_lsc_abcd_wave1.sh
+bash /home/jovyan/kruzhilov/universal_batch_lsc_abcd_wave2.sh
+bash /home/jovyan/kruzhilov/universal_batch_lsc_abcd_wave1_resume.sh
+bash /home/jovyan/kruzhilov/universal_batch_lsc_abcd_wave2_resume.sh
+# two independent 4-GPU jobs, one full A/B/C/D quartet each
+bash /home/jovyan/kruzhilov/universal_batch_lsc_abcd_wave1_seed43.sh
+bash /home/jovyan/kruzhilov/universal_batch_lsc_abcd_wave1_seed44.sh
+bash /home/jovyan/kruzhilov/universal_batch_lsc_abcd_wave2_seed45.sh
+bash /home/jovyan/kruzhilov/universal_batch_lsc_abcd_wave2_seed46.sh
+bash /home/jovyan/kruzhilov/universal_batch_lsc_abcd_wave1_seed43_resume.sh
+bash /home/jovyan/kruzhilov/universal_batch_lsc_abcd_wave1_seed44_resume.sh
+bash /home/jovyan/kruzhilov/universal_batch_lsc_abcd_wave2_seed45_resume.sh
+bash /home/jovyan/kruzhilov/universal_batch_lsc_abcd_wave2_seed46_resume.sh
+
+DRY_RUN=1 bash /home/jovyan/kruzhilov/universal_batch_lsc_abcd_wave1.sh
+python experiments/lsc_dpo/collect_abcd.py --root checkpoints/hsteer/4b/lsc_abcd_strict_v1/lsc_abcd_strict_v1 --experiment-id lsc_abcd_strict_v1
+python experiments/lsc_dpo/collect_abcd.py --root checkpoints/hsteer/4b/lsc_abcd_strict_v1/lsc_abcd_strict_v1 --experiment-id lsc_abcd_strict_v1 --seeds 43,44 --allow-partial-wave
+```

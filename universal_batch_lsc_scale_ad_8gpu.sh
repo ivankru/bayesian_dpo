@@ -338,6 +338,41 @@ run_status() {
   echo "incomplete"
 }
 
+identity_ok() {
+  local worker="$1"
+  local seed="$2"
+  local out_dir
+  out_dir="$(output_dir_for "$worker" "$seed")"
+  "$PYTHON" - "$out_dir" "$worker" "$seed" "$EXPERIMENT_ID" "$DETERMINISM_MODE" "$PAIR_KIND" "$MAX_STEPS" <<'PY'
+import json, os, sys
+path, worker, seed, experiment_id, mode, pair_kind, max_steps = sys.argv[1:]
+cfg_path = os.path.join(path, "config.json")
+if not os.path.isfile(cfg_path):
+    raise SystemExit(1)
+cfg = json.load(open(cfg_path, encoding="utf-8"))
+protocol = "lsc_scale_ad_strict" if mode == "strict" else "lsc_scale_ad_legacy"
+if str(cfg.get("protocol") or "") != protocol:
+    raise SystemExit(1)
+saved_mode = (cfg.get("determinism") or {}).get("determinism_mode") or cfg.get("determinism_mode")
+if saved_mode != mode:
+    raise SystemExit(1)
+role = "A" if worker in ("A0", "A1") else worker
+if str(cfg.get("role") or "") != role:
+    raise SystemExit(1)
+if str(cfg.get("worker_id") or worker) != worker:
+    raise SystemExit(1)
+if int(cfg.get("seed", -1)) != int(seed):
+    raise SystemExit(1)
+if str(cfg.get("experiment_id") or cfg.get("run_id") or "") != str(experiment_id):
+    raise SystemExit(1)
+if int(cfg.get("max_steps", -1)) != int(max_steps):
+    raise SystemExit(1)
+if str(cfg.get("pair_kind") or "") != str(pair_kind):
+    raise SystemExit(1)
+print("ok")
+PY
+}
+
 confirmed_step_for() {
   local seed="$1"
   local left right
@@ -440,8 +475,12 @@ build_train_cmd() {
   status_l="$(run_status "$(output_dir_for "$left" "$seed")")"
   status_r="$(run_status "$(output_dir_for "$right" "$seed")")"
   if [[ "$status_l" == "success" && "$status_r" == "success" ]]; then
-    TRAIN_ACTION="skip"
-    return 0
+    if identity_ok "$left" "$seed" >/dev/null && identity_ok "$right" "$seed" >/dev/null; then
+      TRAIN_ACTION="skip"
+      return 0
+    fi
+    echo "ERROR: seed $seed has SUCCESS logs but incompatible protocol/determinism/config; refusing to skip or overwrite" >&2
+    exit 1
   fi
   if [[ "$status_l" == "success" || "$status_r" == "success" ]]; then
     echo "ERROR: seed $seed has mixed SUCCESS state $left=$status_l $right=$status_r" >&2
@@ -508,6 +547,7 @@ if [[ "$DRY_RUN" == "1" ]]; then
   if [[ -n "${WAVE_GPUS:-}" ]]; then
     dry_end=$((POINT_OFFSET + WAVE_GPUS - 1))
   fi
+  # The same WAVE_GPUS bound is applied to the real local-fork and MPI launch.
   if [[ "$dry_end" -ge "${#POINTS[@]}" ]]; then
     dry_end=$(( ${#POINTS[@]} - 1 ))
   fi
@@ -551,6 +591,9 @@ if [[ "$MPI_SIZE" -le 1 && "$n_visible" -ge 1 ]]; then
   echo "mode: local-fork"
   start="$POINT_OFFSET"
   last=$((start + n_visible - 1))
+  if [[ -n "${WAVE_GPUS:-}" ]]; then
+    last=$((start + WAVE_GPUS - 1))
+  fi
   if [[ "$PAIR_KIND" == "aa" && "$n_visible" -gt 2 ]]; then
     last=$((start + 1))
   fi
@@ -601,6 +644,11 @@ fi
 
 echo "mode: one-point-per-process"
 point_idx=$((MPI_RANK + POINT_OFFSET))
+if [[ -n "${WAVE_GPUS:-}" && "$MPI_RANK" -ge "$WAVE_GPUS" ]]; then
+  echo "rank $MPI_RANK is past WAVE_GPUS=$WAVE_GPUS. exit 0."
+  trap - EXIT
+  exit 0
+fi
 if [[ "$point_idx" -ge "$n_points" ]]; then
   echo "rank $MPI_RANK offset $POINT_OFFSET is past the last point. exit 0."
   trap - EXIT

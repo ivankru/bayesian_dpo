@@ -50,6 +50,41 @@ def _read_json(path: str) -> Optional[dict]:
         return None
 
 
+def handshake_path(directory: str, worker: str) -> str:
+    return os.path.join(os.path.abspath(directory), f"handshake_{worker}.json")
+
+
+def write_handshake(directory: str, worker: str, attempt_id: str, partner_pids: dict) -> None:
+    _atomic_write_json(
+        handshake_path(directory, worker),
+        {
+            "attempt_id": str(attempt_id),
+            "worker_id": str(worker),
+            "pid": int(os.getpid()),
+            "partner_pids": {
+                str(key): int(value)
+                for key, value in partner_pids.items()
+                if value is not None
+            },
+        },
+    )
+
+
+def handshake_observes(directory: str, worker: str, attempt_id: str, worker_pid, observer: str, observer_pid) -> bool:
+    record = _read_json(handshake_path(directory, worker))
+    if not isinstance(record, dict):
+        return False
+    if str(record.get("attempt_id") or "") != str(attempt_id):
+        return False
+    try:
+        if int(record.get("pid", -1)) != int(worker_pid):
+            return False
+        seen = record.get("partner_pids") or {}
+        return int(seen.get(str(observer), -1)) == int(observer_pid)
+    except (TypeError, ValueError):
+        return False
+
+
 def _require_id(name: str, value: str) -> str:
     text = str(value or "").strip()
     if not text:
@@ -181,6 +216,7 @@ def negotiate_pair_attempt(
     state_path = os.path.join(pair_dir, "attempt.json")
     owner = f"{os.getpid()}:{uuid.uuid4().hex}"
     deadline = time.monotonic() + float(timeout_sec)
+    partner_seen_live = False
     while True:
         fd = os.open(lock_path, os.O_CREAT | os.O_RDWR, 0o644)
         try:
@@ -221,6 +257,7 @@ def negotiate_pair_attempt(
                     "roles": {},
                 }
                 roles = {}
+                partner_seen_live = False
             roles = {
                 key: value
                 for key, value in dict(state.get("roles") or {}).items()
@@ -241,7 +278,38 @@ def negotiate_pair_attempt(
                 "roles": roles,
             }
             _atomic_write_json(state_path, state)
-            if _registration_belongs(roles.get(partner), attempt_id):
+            partner_record = roles.get(partner) if isinstance(roles.get(partner), dict) else None
+            partner_live_now = bool(
+                _registration_belongs(partner_record, attempt_id)
+                and (
+                    _pid_alive((partner_record or {}).get("pid"))
+                    or role_lock_held(pair_dir, partner)
+                )
+            )
+            if partner_live_now:
+                partner_seen_live = True
+                if partner_record.get("pid") is not None:
+                    write_handshake(
+                        pair_dir,
+                        worker,
+                        attempt_id,
+                        {partner: partner_record.get("pid")},
+                    )
+            partner_acked = bool(
+                partner_record
+                and partner_record.get("pid") is not None
+                and handshake_observes(
+                    pair_dir,
+                    partner,
+                    attempt_id,
+                    partner_record.get("pid"),
+                    worker,
+                    os.getpid(),
+                )
+            )
+            if (partner_seen_live or partner_acked) and _registration_belongs(
+                partner_record, attempt_id
+            ):
                 return {
                     "experiment_id": experiment_id,
                     "attempt_id": attempt_id,

@@ -70,15 +70,61 @@ def _scalar_delta(left, right) -> Optional[dict]:
     return {"left": a, "right": b, "abs": abs_dev, "rel": abs_dev / scale}
 
 
-def compare(dir_a0: str, dir_a1: str) -> dict:
-    left = _index(_read_jsonl(os.path.join(dir_a0, "diag_hashes.jsonl")))
-    right = _index(_read_jsonl(os.path.join(dir_a1, "diag_hashes.jsonl")))
+def _status(run_dir: str) -> str:
+    path = os.path.join(run_dir, "train.log")
+    if not os.path.isfile(path):
+        return "missing"
+    text = open(path, encoding="utf-8").read()
+    if "Run status: SUCCESS" in text:
+        return "success"
+    if "Run status: FAIL" in text or "Traceback" in text:
+        return "failed"
+    return "incomplete"
+
+
+def _expected_steps(run_dir: str, fallback: int = 20) -> int:
+    cfg_path = os.path.join(run_dir, "config.json")
+    if os.path.isfile(cfg_path):
+        cfg = json.load(open(cfg_path, encoding="utf-8"))
+        stop = int(cfg.get("stop_after_steps") or 0)
+        if stop > 0:
+            return stop
+        if int(cfg.get("max_steps") or 0) > 0:
+            return int(cfg["max_steps"])
+    return int(fallback)
+
+
+def compare(dir_a0: str, dir_a1: str, expected_steps: Optional[int] = None) -> dict:
+    for label, path in (("A0", dir_a0), ("A1", dir_a1)):
+        status = _status(path)
+        if status != "success":
+            left_rows = _read_jsonl(os.path.join(dir_a0, "diag_hashes.jsonl"))
+            right_rows = _read_jsonl(os.path.join(dir_a1, "diag_hashes.jsonl"))
+            return {
+                "ok": False,
+                "error": f"{label} status={status}",
+                "partial_steps_a0": sorted({int(row["step"]) for row in left_rows}),
+                "partial_steps_a1": sorted({int(row["step"]) for row in right_rows}),
+            }
+    left_rows = _read_jsonl(os.path.join(dir_a0, "diag_hashes.jsonl"))
+    right_rows = _read_jsonl(os.path.join(dir_a1, "diag_hashes.jsonl"))
+    left = _index(left_rows)
+    right = _index(right_rows)
+    if len(left) != len(left_rows) or len(right) != len(right_rows):
+        return {"ok": False, "error": "duplicate diagnostic rows"}
     if not left or not right:
         return {
             "ok": False,
             "error": "missing diag_hashes.jsonl; rerun A/A with --diag-level heavy",
         }
+    want = int(expected_steps or _expected_steps(dir_a0))
     steps = sorted({step for step, _stage in set(left) | set(right)})
+    if steps != list(range(1, want + 1)):
+        return {
+            "ok": False,
+            "error": f"expected steps 1..{want}, got {steps}",
+            "first_step": steps[0] if steps else None,
+        }
     for step in steps:
         for stage in STAGES:
             row_l = left.get((step, stage))
@@ -113,8 +159,9 @@ def main(argv=None) -> None:
     parser = argparse.ArgumentParser()
     parser.add_argument("--dir-a0", required=True)
     parser.add_argument("--dir-a1", required=True)
+    parser.add_argument("--expected-steps", type=int, default=None)
     args = parser.parse_args(argv)
-    report = compare(args.dir_a0, args.dir_a1)
+    report = compare(args.dir_a0, args.dir_a1, expected_steps=args.expected_steps)
     print(json.dumps(report, indent=2, sort_keys=True))
     if not report.get("ok"):
         raise SystemExit(1)

@@ -300,6 +300,63 @@ def validated_pair_step(
     return 0
 
 
+def validated_group_step(
+    role_dirs: dict,
+    *,
+    seed: int,
+    experiment_id: str,
+    train_order_sha256: Optional[str] = None,
+    require_controller_role: str = "B",
+) -> int:
+    """Highest step whose A/B/C/D checkpoints all validate."""
+    roles = ("A", "B", "C", "D")
+    missing = [role for role in roles if role not in role_dirs]
+    if missing:
+        raise RuntimeError(f"group checkpoint is missing roles {missing}")
+    common = None
+    for role in roles:
+        steps = set(list_step_checkpoints(role_dirs[role]))
+        common = steps if common is None else (common & steps)
+    common = sorted(common or [], reverse=True)
+    errors = []
+    for step in common:
+        try:
+            blobs = {}
+            for role in roles:
+                blobs[role] = validate_lsc_checkpoint(
+                    step_ckpt_dir(role_dirs[role], step),
+                    role=role,
+                    seed=seed,
+                    experiment_id=experiment_id,
+                    expected_step=step,
+                    train_order_sha256=train_order_sha256,
+                    worker_id=role,
+                    require_shadow=(role == "B"),
+                    require_controller=(role == require_controller_role),
+                )
+            orders = {blobs[role].get("train_order_sha256") for role in roles}
+            if len(orders) != 1:
+                raise RuntimeError(f"group step {step} train_order hashes differ")
+            rngs = [blobs[role].get("torch_rng") for role in roles]
+            first = rngs[0]
+            for other in rngs[1:]:
+                if hasattr(first, "equal") and not first.equal(other):
+                    raise RuntimeError(f"group step {step} torch_rng differs")
+            for blob in blobs.values():
+                for key in ("torch_rng", "py_rng", "np_rng"):
+                    if key not in blob:
+                        raise RuntimeError(f"group step {step} is missing {key}")
+            return int(step)
+        except Exception as exc:
+            errors.append(f"step {step}: {exc}")
+            continue
+    if common and errors:
+        raise RuntimeError(
+            "no intact mutually confirmed group checkpoint: " + "; ".join(errors)
+        )
+    return 0
+
+
 def write_pair_confirmed(
     pair_dir: str,
     step: int,
@@ -308,6 +365,8 @@ def write_pair_confirmed(
     *,
     attempt_id: Optional[str] = None,
     writer: str = "B",
+    protocol: Optional[str] = None,
+    roles: Optional[Iterable[str]] = None,
 ) -> None:
     os.makedirs(pair_dir, exist_ok=True)
     path = os.path.join(pair_dir, "confirmed.json")
@@ -323,6 +382,10 @@ def write_pair_confirmed(
         "attempt_id": None if attempt_id is None else str(attempt_id),
         "writer": str(writer),
     }
+    if protocol:
+        payload["protocol"] = str(protocol)
+    if roles:
+        payload["roles"] = [str(item) for item in roles]
     with open(tmp, "w", encoding="utf-8") as handle:
         json.dump(payload, handle, indent=2)
         handle.write("\n")
